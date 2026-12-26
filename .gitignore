@@ -1,0 +1,18 @@
+# 构建中间产物
+.work/
+.tools/
+build/keys/
+keys/
+*.class
+*.dex
+*.zip
+
+# 签名私钥绝不能提交
+*.pem
+*.jks
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+*.iml

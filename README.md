@@ -1,0 +1,124 @@
+# HiTV 桌面守护（hitv-desktop-guard）
+
+给荣耀盒子 Pro（HiTV-M1，Android 5.1.1，CIBN 定制固件）上一个「不会被固件杀掉」的三方桌面自启动方案。
+
+开机自动进 HaloTV / Aerial 这类三方桌面，按 HOME 稳定回三方桌面，进程被杀或原厂桌面卡死能自愈。APK 125 KB，常驻内存约 10 MB。
+
+![界面](docs/screenshot-ui.png)
+
+## 为什么需要它
+
+这台盒子的固件在原厂桌面（`com.huawei.acp.hitvvideo` 的 `:home` 进程）每次进前台时，AMS 会执行一次 `kill no need app flag 1`，reason 记作 `sw user request`，把 adj 1/2/5 的三方应用连根杀掉。所以：
+
+- 三方桌面自带的守护来不及跑就被杀，开机自启在盒子上全部失效；
+- 把三方桌面设成系统默认桌面也不行，Android 5.1 没有 `pm set-home-activity`，首选 HOME 是系统应用写的，无 root 清不掉。
+
+本项目的做法是绕开这两条路：以无障碍服务身份常驻，直接吞掉遥控器的 HOME 键，自己把目标桌面拉到前台；再用挂在 `system_server` 里的闹钟看门狗保证被杀后 5 秒内复活。
+
+## 能做什么
+
+- 开机自动进三方桌面，不闪原厂桌面（实测 `BOOT_COMPLETED` 后 8.7 秒到位）
+- 按 HOME 稳定回三方桌面，不跳原厂
+- 守护进程被 SIGKILL、无障碍被解绑、原厂桌面 I/O 卡死，都能自愈
+- 回桌面后压住后台播放的声音
+- 遥控语音喊「急救」或「修改」手动拉起一次
+- 目标桌面运行时自动枚举，界面上点一下就能在多个桌面之间切换，不用改代码
+
+## 做不到什么
+
+- 不能把三方桌面设成系统默认桌面，固件层不支持
+- 不能真正杀掉别的应用进程，见下方「已知限制」
+
+## 工作原理
+
+| 环节 | 做法 |
+| --- | --- |
+| 开机 | `BootReceiver` 收到 `BOOT_COMPLETED` 挂闹钟，看门狗第一轮发现无障碍没绑上就先重绑，再拉起目标桌面 |
+| 按 HOME | 无障碍 `onKeyEvent` 吞掉 `KEYCODE_HOME`；同时监听 `CLOSE_SYSTEM_DIALOGS` 广播，300 ms 后闹钟补拉兜底 |
+| 拉起桌面 | 不发 HOME 意图，按包名查目标桌面的 HOME Activity，用 `setClassName` 指定组件启动 |
+| 看门狗 | 单发闹钟自续，每轮查 `ActivityManager.getRunningServices()` 判断守护是否真在跑，死了立刻重绑并拉起 |
+| 卡死自愈 | 原厂桌面卡在 D 状态（不可中断 I/O）时遥控整机失灵，靠闹钟把前台强切到目标桌面，让卡住的进程放弃 I/O |
+| 后台声音 | 回桌面后申请 `AUDIOFOCUS_GAIN`；2.5 秒后若 `isMusicActive()` 仍为真，借一次原厂桌面触发固件清场，1.2 秒后拉回 |
+
+## 安装
+
+```bash
+adb install -r dist/hitv-desktop-guard-4.3.apk
+```
+
+装好后：
+
+1. 打开「急救」，确认「目标桌面」格子指的是你要用的桌面（三方桌面自动排在前面）。
+2. 进「无障碍设置」把「守护」打开。
+3. 用遥控按一次 HOME 验证，应当直接落在目标桌面。
+4. 在目标桌面里把它自带的守护、自启动关掉，两个守护会抢 HOME。
+
+语音唤出按**包名**索引，不是按显示名。`com.doubao.rescue` 被语音索引收录后，喊「打开急救」才有效；卸载重装（尤其换了签名）之后要重新装一遍让它重新入库。
+
+## 界面
+
+一屏网格，遥控器方向键 + OK 操作：
+
+- 主功能：无障碍服务状态、守护模式（常驻 / 仅开机一次）、卡死自修、启动延迟、开关 ADB、目标桌面、返回桌面、原生设置、无障碍设置
+- 右侧竖排：系统里所有注册了 HOME 的桌面，点一下循环切换，浅绿为选中、淡红为未选中
+- 底部：当前 IP、内存、存储占用
+
+## 诊断
+
+盒子 IP `192.168.3.10:5555`。
+
+| 目的 | 命令 |
+| --- | --- |
+| 当前前台 | `adb shell "dumpsys window windows \| grep -m1 mCurrentFocus"` |
+| 守护是否绑定 | `adb shell "dumpsys accessibility \| grep -c label=守护"`（正常为 1） |
+| 运行日志 | `adb logcat -d -v time -s DoubaoGuard:*` |
+| 音频焦点 | `adb shell "dumpsys audio"` 找 `pack: com.doubao.rescue` |
+| 固件清理痕迹 | `adb logcat -d \| grep "kill no need app"` |
+| 手动清后台 | `adb shell "am broadcast -a com.doubao.rescue.CLEAN"` |
+
+`adb shell input keyevent 3` 注入的 HOME 不会触发按键过滤，也不能验证 HOME 行为，必须用真遥控器。
+
+## 已知限制
+
+- **杀不掉三方进程**：`killBackgroundProcesses` 遍历了 13 个包但进程没死；`am kill` 同样无效；`forceStopPackage` 需要 `FORCE_STOP_PACKAGES`，`pm grant` 报 `not a changeable permission type`。唯一有效的清场方式是让原厂桌面进前台触发固件自己的清理，代价是闪一下原厂桌面。
+- **原厂桌面会 I/O 卡死**：1 GB 级内存跑 cocos2d 桌面，重新加载资源时可能卡进 D 状态。原厂桌面进前台次数越少越安全。
+- **按键过滤时灵时不灵**：真按 HOME 偶尔走不到过滤分支，这时靠广播补拉和看门狗兜底，表现为跳一下原厂再回来。
+- **默认桌面改不了**：`pm set-home-activity` 在 5.1 不存在，`pm disable-user` 系统包被 SecurityException 拒绝。
+
+更详细的机制、参数和排障见 [`docs/使用与维护文档.md`](docs/使用与维护文档.md)。
+
+## 构建
+
+不依赖 Gradle，直接 aapt2 + ecj + d8 出包，再自签 V1 签名。把工具放进 `.tools/`：
+
+| 文件 | 来源 |
+| --- | --- |
+| `aapt2` | Android SDK build-tools |
+| `ecj.jar` | Maven `org.eclipse.jdt:ecj` |
+| `r8.jar` | Maven `com.android.tools:r8` |
+| `a22.jar` | Robolectric `android-all:5.1.1_r9`，仅做编译 classpath |
+| `resjar.jar` | Robolectric `android-all-instrumented`（5.1.1），必须带 `resources.arsc` |
+
+```bash
+TOOLS=./.tools bash build/build.sh
+python3 build/sign.py .work/app.apk dist/hitv-desktop-guard-signed.apk
+```
+
+签名密钥放在 `keys/`，首次运行自动生成，**不要提交到仓库**，也不要换：换密钥会导致覆盖安装失败，且无障碍授权和语音入口一起丢。
+
+## 目录
+
+```
+app/      AndroidManifest.xml、java/com/doubao/rescue/*.java、res/
+build/    build.sh（aapt2+ecj+d8）、sign.py（V1 自签）
+docs/     使用与维护文档、界面截图
+dist/     预编译 APK
+```
+
+## 免责声明
+
+只在自己拥有的设备上使用。它依赖无障碍服务拦截 HOME 键，属于系统层面的 hack；刷机、改系统设置都有变砖和丢保修的风险，操作前先确认能恢复出厂。作者不对任何设备损坏负责。
+
+## License
+
+MIT

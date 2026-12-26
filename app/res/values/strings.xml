@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">急救</string>
+    <string name="service_desc">等待原厂桌面加载完成后拉起第三方桌面，带争抢风暴保护与一键刹车</string>
+</resources>
