@@ -89,22 +89,26 @@ adb install -r dist/hitv-desktop-guard-4.3.apk
 
 ## 构建
 
-不依赖 Gradle，直接 aapt2 + ecj + d8 出包，再自签 V1 签名。把工具放进 `.tools/`：
-
-| 文件 | 来源 |
-| --- | --- |
-| `aapt2` | Android SDK build-tools |
-| `ecj.jar` | Maven `org.eclipse.jdt:ecj` |
-| `r8.jar` | Maven `com.android.tools:r8` |
-| `a22.jar` | Robolectric `android-all:5.1.1_r9`，仅做编译 classpath |
-| `resjar.jar` | Robolectric `android-all-instrumented`（5.1.1），必须带 `resources.arsc` |
+不依赖 Gradle，直接 aapt2 + ecj + d8 出包，再自签 V1 签名。三条命令就能复现：
 
 ```bash
-TOOLS=./.tools bash build/build.sh
+bash build/fetch-tools.sh     # 首次拉依赖到 .tools/，约 126 MB
+bash build/build.sh           # 出包
 python3 build/sign.py .work/app.apk dist/hitv-desktop-guard-signed.apk
 ```
 
-签名密钥放在 `keys/`，首次运行自动生成，**不要提交到仓库**，也不要换：换密钥会导致覆盖安装失败，且无障碍授权和语音入口一起丢。
+`fetch-tools.sh` 会下载：
+
+| 文件 | 来源 |
+| --- | --- |
+| `aapt2`、`d8.jar` | Android build-tools r34（Google 官方 zip） |
+| `ecj.jar` | Maven `org.eclipse.jdt:ecj:3.33.0` |
+| `a22.jar` | Robolectric `android-all:5.1.1_r9`，编译期 classpath |
+| `resjar.jar` | Robolectric `android-all-instrumented:5.1.1_r9`，带 `resources.arsc`，`aapt2 link` 的 `-I` 必须指向它 |
+
+已有 Android SDK 或自己的工具链时，把文件丢进 `.tools/`（或用 `TOOLS=/path`）跳过下载也行。
+
+签名密钥放在 `keys/`，首次运行自动生成，**不要提交到仓库**，也不要换：换密钥会导致覆盖安装失败，无障碍授权和语音入口一起丢。
 
 ## 目录
 

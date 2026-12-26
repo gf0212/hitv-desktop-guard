@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 荣耀盒子 Pro（HiTV-M1）桌面守护 APK 构建脚本
 # 不用 Gradle，直接 aapt2 + ecj + d8 出包，再自签 V1 签名。
-# 依赖（放到 .tools/ 下）：
+# 依赖可以直接跑 build/fetch-tools.sh 拉齐，或自己放进 .tools/：
 #   aapt2            来自 Android SDK build-tools
 #   ecj.jar          来自 Maven org.eclipse.jdt:ecj
 #   r8.jar           来自 Maven com.android.tools:r8
@@ -25,7 +25,9 @@ cd "$S"
 java -jar "$T/ecj.jar" -d "$W/classes" -cp "$T/a22.jar" -source 1.7 -target 1.7 -nowarn \
   java/com/doubao/rescue/*.java
 
-java -cp "$T/r8.jar" com.android.tools.r8.D8 --min-api 22 --lib "$T/a22.jar" --output "$W/dex" \
+# d8 优先用 build-tools 自带的 d8.jar，没有就退回独立的 r8.jar
+D8JAR=$T/d8.jar; [ -s "$D8JAR" ] || D8JAR=$T/r8.jar
+java -cp "$D8JAR" com.android.tools.r8.D8 --min-api 22 --lib "$T/a22.jar" --output "$W/dex" \
   $(find "$W/classes" -name '*.class')
 
 cp "$W/base.apk" "$W/app.apk"
