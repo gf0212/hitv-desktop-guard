@@ -114,7 +114,7 @@ python3 build/sign.py .work/app.apk dist/hitv-desktop-guard-signed.apk
 
 ```
 app/      AndroidManifest.xml、java/com/doubao/rescue/*.java、res/
-build/    build.sh（aapt2+ecj+d8）、sign.py（V1 自签）
+build/    fetch-tools.sh（拉依赖）、build.sh（aapt2+ecj+d8）、sign.py（V1 自签）
 docs/     使用与维护文档、界面截图
 dist/     预编译 APK
 ```
