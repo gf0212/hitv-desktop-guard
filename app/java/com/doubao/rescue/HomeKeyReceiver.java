@@ -23,6 +23,11 @@ public class HomeKeyReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context ctx, Intent intent) {
         if (intent == null) return;
+        if (ctx.getSharedPreferences("guard", Context.MODE_PRIVATE)
+                .getInt("enable", 1) != 1) {
+            Log.i(TAG, "rescue disabled, ignore " + intent.getAction());
+            return;
+        }
         String action = intent.getAction();
         if ("com.doubao.rescue.CLEAN".equals(action)) {
             // 手动清后台（调试/备用入口）：adb shell am broadcast -a com.doubao.rescue.CLEAN

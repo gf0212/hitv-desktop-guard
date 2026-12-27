@@ -25,13 +25,38 @@ public class AlarmReceiver extends BroadcastReceiver {
     /** 回桌面 2.5 秒后检查还有没有声音在放 */
     public static final int STEP_AUDIO_CHECK = 14;
 
+    /**
+     * 待机时看门狗的间隔：待机期间没活要干，这里只是「保命网」——
+     * 万一进程连着无障碍绑定一起被系统清掉，靠它把闹钟链接上。
+     * 亮屏广播是动态注册的，服务死了就收不到，所以这张网不能没有。
+     */
+    private static final long SCREEN_OFF_WD_MS = 600000L;
+    /** 看门狗最近一跳的时刻与计数：只放内存，界面直接读，避免每 2 秒写一次盘 */
+    public static volatile long lastWdAt = 0L;
+    public static volatile int lastWdSeq = 0;
+    /** 讯飞无障碍清洗节流（看门狗 2 秒一跳，别每次都读系统设置） */
+    private static long lastPurgeAt = 0L;
+
     @Override
     public void onReceive(Context ctx, Intent intent) {
         int step = intent == null ? 0 : intent.getIntExtra("step", 0);
         try {
             SharedPreferences p = ctx.getSharedPreferences("guard", Context.MODE_PRIVATE);
+            if (p.getInt("enable", 1) != 1) {
+                // 急救总开关关掉：闹钟链一律不干活，也不续看门狗
+                Log.i(TAG, "rescue disabled, skip step " + step);
+                return;
+            }
             String target = p.getString("target", "app.orchard.tv");
             Log.i(TAG, "alarm step " + step);
+            // 待机（灭屏）时除了看门狗续命什么都不做，亮屏后自然恢复
+            boolean screenOn = GuardService.isScreenOn(ctx)
+                    || GuardService.musicActive(ctx);   // 灭屏但还在放声音，照常干活
+            if (!screenOn && step != STEP_WATCHDOG) {
+                // 灭屏期间的开机/回桌面/清后台一类动作全部留到亮屏再做
+                Log.i(TAG, "screen off, skip step " + step);
+                return;
+            }
             switch (step) {
                 case 1:
                     setMine(ctx, false);
@@ -50,17 +75,28 @@ public class AlarmReceiver extends BroadcastReceiver {
                     if (!alive(p)) launch(ctx, target);
                     break;
                 case STEP_WATCHDOG:
+                    lastWdAt = System.currentTimeMillis();
+                    if (++lastWdSeq > 100) lastWdSeq = 0;
+                    if (!screenOn) {
+                        rearmWatchdog(ctx, SCREEN_OFF_WD_MS);
+                        break;
+                    }
+                    if (lastWdAt - lastPurgeAt > 10000L) {
+                        lastPurgeAt = lastWdAt;
+                        if (GuardService.enforceSelfOnly(ctx)) OpLog.add(ctx, "清理其它无障碍");
+                    }
                     // 直接问系统「我们的无障碍服务还在跑吗」，不依赖心跳文件，
                     // 进程被固件 SIGKILL 时也能立刻发现并重绑 + 拉回三方桌面
                     if (!guardRunning(ctx) || !alive(p)) {
                         Log.w(TAG, "watchdog: guard dead, rebind + relaunch");
+                        OpLog.add(ctx, "看门狗重绑");
                         setMine(ctx, true);
                         launch(ctx, target);
                     } else {
                         Log.i(TAG, "watchdog: guard alive");
                     }
                     // 5 秒后再挂下一次（setRepeating 的间隔在 4.4+ 会被钳到 60 秒，用不了）
-                    rearmWatchdog(ctx);
+                    rearmWatchdog(ctx, 2000L);
                     break;
                 case 11:
                     // 原厂桌面自带「清后台」：刚拉起的桌面常被一起杀掉，这里补一次
@@ -94,6 +130,7 @@ public class AlarmReceiver extends BroadcastReceiver {
                     }
                     if (musicPlaying(ctx)) {
                         Log.w(TAG, "audio still playing -> borrow origin desktop sweep");
+                        OpLog.add(ctx, "有声音→借原厂清");
                         launch(ctx, GuardService.ORIGIN);
                         rearm(ctx, STEP_HOME, target, 1200L, 122);
                     } else {
@@ -145,7 +182,7 @@ public class AlarmReceiver extends BroadcastReceiver {
     }
 
     /** 单发闹钟串起来当看门狗：setRepeating 的间隔会被系统钳到 60 秒 */
-    private void rearmWatchdog(Context ctx) {
+    private void rearmWatchdog(Context ctx, long delayMs) {
         try {
             android.app.AlarmManager am = (android.app.AlarmManager)
                     ctx.getSystemService(Context.ALARM_SERVICE);
@@ -154,7 +191,7 @@ public class AlarmReceiver extends BroadcastReceiver {
             android.app.PendingIntent pi = android.app.PendingIntent.getBroadcast(ctx, 200, i,
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT);
             am.set(android.app.AlarmManager.RTC_WAKEUP,
-                    System.currentTimeMillis() + 2000L, pi);
+                    System.currentTimeMillis() + delayMs, pi);
         } catch (Throwable t) {
             Log.w(TAG, "rearm watchdog failed", t);
         }
@@ -224,14 +261,18 @@ public class AlarmReceiver extends BroadcastReceiver {
                 if (sb.length() > 0) sb.append(':');
                 sb.append(s);
             }
+            String val;
             if (on) {
-                if (sb.length() > 0) sb.append(':');
-                sb.append(GuardService.SELF_SERVICE);
+                // 白名单：只留自己，别人（讯飞/Halo 守护）都摘掉，否则真实遥控按键会被吞
+                sb.setLength(0);
+                val = GuardService.SELF_SERVICE;
+            } else {
+                val = sb.toString();
             }
-            Settings.Secure.putString(cr, "enabled_accessibility_services", sb.toString());
-            Settings.Secure.putInt(cr, "accessibility_enabled", sb.length() > 0 ? 1 : 0);
+            Settings.Secure.putString(cr, "enabled_accessibility_services", val);
+            Settings.Secure.putInt(cr, "accessibility_enabled", val.length() > 0 ? 1 : 0);
             if (on) rebind(cr);
-            Log.i(TAG, "setMine " + on + " -> " + sb.toString());
+            Log.i(TAG, "setMine " + on + " -> " + val);
         } catch (Throwable t) {
             Log.w(TAG, "setMine failed", t);
         }

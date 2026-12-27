@@ -1,13 +1,14 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.doubao.rescue"
-    android:versionCode="31"
-    android:versionName="4.3">
-    <uses-sdk android:minSdkVersion="17" android:targetSdkVersion="22"/>
+    android:versionCode="42"
+    android:versionName="4.3.1">
+    <uses-sdk android:minSdkVersion="17" android:targetSdkVersion="19"/>
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"/>
     <uses-permission android:name="android.permission.WRITE_SETTINGS"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES"/>
+    <uses-permission android:name="android.permission.GET_TASKS"/>
     <uses-permission android:name="android.permission.FORCE_STOP_PACKAGES"/>
     <application android:label="急救" android:icon="@mipmap/ic_launcher" android:allowBackup="false">
         <activity android:name=".MainActivity" android:label="急救" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">

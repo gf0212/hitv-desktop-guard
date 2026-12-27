@@ -19,6 +19,11 @@ public class BootReceiver extends BroadcastReceiver {
         try {
             String a = intent == null ? "" : String.valueOf(intent.getAction());
             Log.i(TAG, "boot receiver: " + a);
+            if (context.getSharedPreferences("guard", Context.MODE_PRIVATE)
+                    .getInt("enable", 1) != 1) {
+                Log.i(TAG, "rescue disabled, skip boot self-heal");
+                return;
+            }
             AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
             if (am == null) return;
             long now = System.currentTimeMillis();

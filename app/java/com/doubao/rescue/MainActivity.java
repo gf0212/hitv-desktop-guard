@@ -10,6 +10,9 @@ import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.StatFs;
@@ -38,6 +41,7 @@ public class MainActivity extends Activity {
 
     private static final int[] DELAYS = new int[] { 0, 5, 10, 15, 20, 25, 30, 40, 60 };
     private static final String ORIGIN = "com.huawei.acp.hitvvideo";
+    private static final String VENDOR_SETTINGS_PKG = "com.huawei.settings";
     private static final String SETTINGS_PKG = "com.android.settings";
     private static final int TICK_MS = 2000;
 
@@ -63,8 +67,29 @@ public class MainActivity extends Activity {
     private static final int C_DETAIL = 0xFF7A8BA3;
 
     private SharedPreferences prefs;
-    private int lastFocus = 0;
+    /** 进界面时光标落在「桌面设置」这一格（索引 4） */
+    private int lastFocus = 4;
+    /** 重建界面期间锁住焦点记录，避免布局瞬间的临时焦点把用户选择冲掉 */
+    private boolean focusLock = false;
+    /** 「无障碍服务」这一格的文字与开关，跟着实时刷新 */
+    private TextView accCapView;
+    private View accKnobView, accTrackView;
+    private int accTravel;
+    private View lastToggleKnob, lastToggleTrackView;
+    /** 左侧「运行状态」四行：标签固定，值随运行情况变绿/变红 */
+    private TextView stAcc, stKey, stBeat, stWd;
+    /** 心跳 / 看门狗 两个周期进度条的填充块 */
+    private View stBeatFill;
+    private FrameLayout stBeatBar;
+    private TextView stBeatPeriod;
+    /** 看门狗用两颗点做 0/1/2 循环亮，代替进度条 */
+    private final View[] stWdDots = new View[4];
+    private LinearLayout lastStatusRow;
+    private static final long BEAT_PERIOD = 15000L;
+    private static final long WD_PERIOD = 2000L;
     private boolean repairedOnce = false;
+    /** 返回键：2 秒内再按一次才退出 */
+    private long lastBackAt = 0L;
 
     private final List<String> homePkgs = new ArrayList<String>();
     private final List<String> homeLabels = new ArrayList<String>();
@@ -74,8 +99,20 @@ public class MainActivity extends Activity {
     private final List<LinearLayout> sideBoxes = new ArrayList<LinearLayout>();
     private final List<TextView> sideNames = new ArrayList<TextView>();
     private final List<ImageView> sideIcos = new ArrayList<ImageView>();
+    /** 当前前台桌面（左侧状态栏用）+ 各桌面进程是否活着（右侧格标「运行中」），都节流刷新 */
+    private final Runnable runRefreshTick = new Runnable() {
+        public void run() {
+            markRunning();
+        }
+    };
+    private final List<TextView> sideRuns = new ArrayList<TextView>();
+    /** 本次进界面时判定出来的：哪些桌面进程活着、当前是哪个桌面（点选时直接读，不再查系统） */
+    private final java.util.HashSet<String> aliveHomes = new java.util.HashSet<String>();
+    private String pageCurrent = null;
 
     private TextView targetCapView;
+    /** 上一个实际在用的目标桌面：退出急救时用它来关掉旧桌面进程 */
+    private String prevTarget;
     private TextView ipView;
     private View memFill, memSpace;
     private TextView memVal;
@@ -89,9 +126,9 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("guard", MODE_PRIVATE);
-        if (!prefs.contains("delay")) prefs.edit().putInt("delay", 20).commit();
-        if (!prefs.contains("mode")) prefs.edit().putInt("mode", 1).commit();
-        if (!prefs.contains("storm")) prefs.edit().putBoolean("storm", true).commit();
+        if (!prefs.contains("delay")) prefs.edit().putInt("delay", 20).apply();
+        if (!prefs.contains("mode")) prefs.edit().putInt("mode", 1).apply();
+        if (!prefs.contains("storm")) prefs.edit().putBoolean("storm", true).apply();
     }
 
     private int res(String name) {
@@ -102,19 +139,91 @@ public class MainActivity extends Activity {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
     }
 
+    /** 一行日志：8sp、只读、不上焦点、超长省略 */
+    /** 日志里有信息量的那几种：无障碍、急救总开关、卡死自修（关掉/失败还额外标红） */
+    private boolean logKey(String s) {
+        return s.indexOf("无障碍") >= 0 || s.indexOf("急救") >= 0
+                || s.indexOf("自修") >= 0 || s.indexOf("重绑") >= 0;
+    }
+
+    private TextView logLineView(String text) {
+        TextView v = new TextView(this);
+        // 时间只到分钟，后面留出间隔，正文按重要性上色
+        String time = "";
+        String body = text == null ? "" : text;
+        int sp = body.indexOf(' ');
+        if (sp > 0) {
+            time = body.substring(0, sp);
+            body = body.substring(sp + 1);
+            // 老格式 HH:mm:ss 也兼容
+            int c = time.indexOf(':');
+            if (c > 0 && time.indexOf(':', c + 1) > 0) time = time.substring(0, time.indexOf(':', c + 1));
+        }
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        if (time.length() > 0) {
+            int st = sb.length();
+            sb.append(time);
+            sb.append("    ");
+            sb.setSpan(new ForegroundColorSpan(0xFF76839A), st, st + time.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        int bs = sb.length();
+        sb.append(body);
+        int col;
+        if (body.indexOf("失败") >= 0) col = 0xFFFF8A80;
+        else if (logKey(body)) col = (body.indexOf("关") >= 0) ? 0xFFFFA08A : 0xFFFFD166;
+        else col = C_DETAIL;
+        sb.setSpan(new ForegroundColorSpan(col), bs, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        v.setText(sb);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        v.setTextColor(C_DETAIL);
+        v.setSingleLine(true);
+        v.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        v.setIncludeFontPadding(false);
+        v.setGravity(Gravity.LEFT);
+        v.setFocusable(false);
+        v.setClickable(false);
+        v.setLayoutParams(new LinearLayout.LayoutParams(dp(136), dp(15)));
+        return v;
+    }
+
+    /** 版本号取自清单里的 versionName，改版本只改 AndroidManifest */
+    private String versionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pi.versionName == null ? "" : pi.versionName;
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
     private void toast(String s) {
         Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
     }
 
     // ---------- 状态 ----------
 
+    private long accReadAt = 0L;
+    private String accRawCache = "";
+
+    /** 读系统无障碍绑定串；1 秒内复用缓存，别让 300ms 一次的刷新变成高频 binder 调用 */
     private String accRaw() {
+        long now = System.currentTimeMillis();
+        if (accReadAt > 0L && now - accReadAt < 1000L) return accRawCache;
         try {
-            String v = Settings.Secure.getString(getContentResolver(), "enabled_accessibility_services");
-            return v == null ? "" : v;
+            String v = Settings.Secure.getString(getContentResolver(),
+                    "enabled_accessibility_services");
+            accRawCache = v == null ? "" : v;
         } catch (Throwable t) {
-            return "";
+            accRawCache = "";
         }
+        accReadAt = now;
+        return accRawCache;
+    }
+
+    /** 刚改过开关就作废缓存，让界面立刻反映新状态 */
+    private void dropAccCache() {
+        accReadAt = 0L;
     }
 
     private boolean accOn() {
@@ -124,6 +233,7 @@ public class MainActivity extends Activity {
     private boolean writeAcc(boolean on) {
         try {
             ContentResolver cr = getContentResolver();
+            dropAccCache();
             String cur = accRaw();
             StringBuilder sb = new StringBuilder();
             String[] parts = cur.split(":");
@@ -140,6 +250,7 @@ public class MainActivity extends Activity {
             }
             boolean ok = Settings.Secure.putString(cr, "enabled_accessibility_services", sb.toString());
             Settings.Secure.putInt(cr, "accessibility_enabled", sb.length() > 0 ? 1 : 0);
+            dropAccCache();
             return ok;
         } catch (Throwable t) {
             return false;
@@ -168,6 +279,7 @@ public class MainActivity extends Activity {
                 if (ri == null || ri.activityInfo == null || ri.activityInfo.packageName == null) continue;
                 String p = ri.activityInfo.packageName;
                 if (p.equals(GuardService.SELF)) continue;
+                if (p.equals(SETTINGS_PKG)) continue;   // 设置不是桌面，列出来点进去也没用
                 if (homePkgs.contains(p)) continue;
                 String label;
                 try {
@@ -224,28 +336,35 @@ public class MainActivity extends Activity {
      * 自动选一个合适的桌面：上次选过的仍然可用就沿用；
      * 否则只在三方桌面里挑，只有一个就用它，多个取最近安装的。
      */
+    /**
+     * 自动选目标桌面：只在「没有配置 / 配置的已卸载」时才猜。
+     * 猜的顺序：上次用过的 → 只剩一个三方 → 认识的稳定桌面按优先级 → 实在认不出就不动。
+     * 故意不用「最近安装的」：新装的往往是广告桌面或游戏盒子顺手带的，自动选中很危险。
+     */
     private String pickTarget() {
         String saved = prefs.getString("target", null);
         if (saved != null && homePkgs.contains(saved)) return saved;
+        String last = prefs.getString("lastHome", null);
+        if (last != null && homePkgs.contains(last) && !last.equals(ORIGIN)) return last;
+
         List<String> third = new ArrayList<String>();
         for (int i = 0; i < homePkgs.size(); i++) {
             if (!isVendor(homePkgs.get(i))) third.add(homePkgs.get(i));
         }
         if (third.size() == 1) return third.get(0);
         if (third.size() > 1) {
-            long best = -1;
-            String bp = third.get(0);
-            for (int i = 0; i < third.size(); i++) {
-                try {
-                    PackageInfo pi = getPackageManager().getPackageInfo(third.get(i), 0);
-                    if (pi.firstInstallTime > best) {
-                        best = pi.firstInstallTime;
-                        bp = third.get(i);
-                    }
-                } catch (Throwable t) {
-                }
+            String[] prefer = new String[] {
+                    "app.halotv.launcher.lite", "app.orchard.tv.lite", "app.orchard.tv",
+                    "com.dangbei.tvlauncher", "com.dangbei.pandora",
+                    "com.znds.tvlauncher", "com.oversea.aslauncher"
+            };
+            for (int i = 0; i < prefer.length; i++) {
+                if (third.contains(prefer[i])) return prefer[i];
             }
-            return bp;
+            // 一个都不认识：不猜，保持现状（宁可停在原厂，也不把陌生桌面设为目标）
+            String cur = prefs.getString("target", ORIGIN);
+            if (homePkgs.contains(cur)) return cur;
+            return ORIGIN;
         }
         return homePkgs.isEmpty() ? ORIGIN : homePkgs.get(0);
     }
@@ -297,6 +416,42 @@ public class MainActivity extends Activity {
         return C_CAP;
     }
 
+    /**
+     * 小开关：按常规——开 = 绿轨道、滑块停在右；关 = 红轨道、滑块停在左。
+     * 每次进界面滑块从对侧滑过来，有个 220ms 的动画。
+     */
+    private View toggleView(final boolean on) {
+        final FrameLayout sw = new FrameLayout(this);
+        GradientDrawable track = new GradientDrawable();
+        track.setCornerRadius(dp(8));
+        track.setColor(on ? 0xFF1F4A3A : 0xFF4A2328);
+        track.setStroke(dp(1), on ? C_BD_ON : C_BD_OFF);
+        sw.setBackgroundDrawable(track);
+
+        final int ks = dp(11);
+        final View knob = new View(this);
+        GradientDrawable kg = new GradientDrawable();
+        kg.setShape(GradientDrawable.OVAL);
+        kg.setColor(on ? C_ICON_ON : C_ICON_OFF);
+        knob.setBackgroundDrawable(kg);
+        FrameLayout.LayoutParams klp = new FrameLayout.LayoutParams(ks, ks);
+        klp.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
+        klp.leftMargin = dp(2);
+        sw.addView(knob, klp);
+
+        lastToggleKnob = knob;
+        lastToggleTrackView = sw;
+        sw.post(new Runnable() {
+            public void run() {
+                int travel = sw.getWidth() - ks - dp(4);
+                if (travel < 0) travel = 0;
+                knob.setTranslationX(on ? 0f : travel);
+                knob.animate().translationX(on ? travel : 0f).setDuration(220L).start();
+            }
+        });
+        return sw;
+    }
+
     private View cell(final int idx, String iconName, String name, String cap, int kind) {
         final LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -333,8 +488,27 @@ public class MainActivity extends Activity {
         cp.setIncludeFontPadding(false);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
         clp.topMargin = dp(2);
-        box.addView(cp, clp);
-        if (idx == 1) targetCapView = cp;
+        if (kind == 0) {
+            box.addView(cp, clp);
+        } else {
+            // 开/关这类两态项：文字左边挂一个小开关，进来时滑块从另一侧滑到位
+            LinearLayout st = new LinearLayout(this);
+            st.setOrientation(LinearLayout.HORIZONTAL);
+            st.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(-2, -2);
+            stlp.topMargin = dp(2);
+            st.addView(toggleView(kind == 1), new LinearLayout.LayoutParams(dp(28), dp(15)));
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
+            tlp.leftMargin = dp(5);
+            st.addView(cp, tlp);
+            box.addView(st, stlp);
+            if (idx == 0) {
+                accCapView = cp;
+                accKnobView = lastToggleKnob;
+                accTrackView = lastToggleTrackView;
+                accTravel = dp(28) - dp(11) - dp(4);
+            }
+        }
 
         box.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
@@ -344,13 +518,235 @@ public class MainActivity extends Activity {
         });
         box.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             public void onFocusChange(View v, boolean has) {
-                if (has) lastFocus = idx;
+                if (has && !focusLock) lastFocus = idx;
                 float s = has ? 1.06f : 1f;
                 v.animate().scaleX(s).scaleY(s).setDuration(120).start();
                 ico.setColorFilter(has ? C_ICON_FOC : icol, PorterDuff.Mode.SRC_IN);
             }
         });
         return box;
+    }
+
+    /** 一行运行状态：左边固定标签，右边值（绿/红） */
+    private TextView statusRow(LinearLayout parent, String label) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(dp(124), dp(14));
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        l.setTextColor(C_SUB);
+        l.setIncludeFontPadding(false);
+        l.setSingleLine(true);
+        r.addView(l, new LinearLayout.LayoutParams(dp(58), -2));
+        TextView v = new TextView(this);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        v.setIncludeFontPadding(false);
+        v.setSingleLine(true);
+        r.addView(v, new LinearLayout.LayoutParams(-2, -2));
+        parent.addView(r, rlp);
+        lastStatusRow = r;
+        return v;
+    }
+
+    /** 心跳行：标签 + 粗一点的进度条（内嵌已过秒数，紧挨绿条）+ 右边的周期 */
+    private void heartbeatRow(LinearLayout parent) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(dp(128), dp(14));
+
+        TextView l = new TextView(this);
+        l.setText("心跳");
+        l.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        l.setTextColor(C_SUB);
+        l.setIncludeFontPadding(false);
+        l.setSingleLine(true);
+        r.addView(l, new LinearLayout.LayoutParams(dp(52), -2));
+
+        stBeatBar = new FrameLayout(this);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(4));
+        bg.setColor(0xFF1C243A);
+        stBeatBar.setBackgroundDrawable(bg);
+
+        stBeatFill = new View(this);
+        GradientDrawable fg = new GradientDrawable();
+        fg.setCornerRadius(dp(4));
+        fg.setColor(C_MEM);
+        stBeatFill.setBackgroundDrawable(fg);
+        stBeatBar.addView(stBeatFill, new FrameLayout.LayoutParams(0, -1));
+
+        // 两条刻度竖线，把条分成三块，不看秒数也能估个大概
+        for (int i = 1; i <= 2; i++) {
+            View tick = new View(this);
+            tick.setBackgroundColor(0xFF0E1526);
+            FrameLayout.LayoutParams tkp = new FrameLayout.LayoutParams(dp(1), -1);
+            tkp.leftMargin = dp(18 * i);
+            stBeatBar.addView(tick, tkp);
+        }
+
+        r.addView(stBeatBar, new LinearLayout.LayoutParams(dp(54), dp(11)));
+
+        stBeatPeriod = new TextView(this);
+        stBeatPeriod.setText("15s");
+        stBeatPeriod.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
+        stBeatPeriod.setTextColor(C_DETAIL);
+        stBeatPeriod.setIncludeFontPadding(false);
+        stBeatPeriod.setSingleLine(true);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-2, -2);
+        plp.leftMargin = dp(4);
+        r.addView(stBeatPeriod, plp);
+
+        parent.addView(r, rlp);
+    }
+
+    private View dotView() {
+        View v = new View(this);
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(0xFF25304A);
+        v.setBackgroundDrawable(g);
+        return v;
+    }
+
+    private LinearLayout.LayoutParams dotLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(5), dp(5));
+        lp.leftMargin = dp(3);
+        return lp;
+    }
+
+    private void setDot(View dot, boolean on, boolean alive) {
+        if (dot == null) return;
+        android.graphics.drawable.Drawable d = dot.getBackground();
+        if (!(d instanceof GradientDrawable)) return;
+        if (!alive) ((GradientDrawable) d).setColor(0xFFFF6B6B);
+        else ((GradientDrawable) d).setColor(on ? C_MEM : 0xFF25304A);
+    }
+
+    /** 一根 3dp 的周期进度条，返回填充块 */
+    private View periodBar(LinearLayout parent) {
+        FrameLayout fr = new FrameLayout(this);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(2));
+        bg.setColor(0xFF1C243A);
+        fr.setBackgroundDrawable(bg);
+        View fill = new View(this);
+        GradientDrawable fg = new GradientDrawable();
+        fg.setCornerRadius(dp(2));
+        fg.setColor(C_MEM);
+        fill.setBackgroundDrawable(fg);
+        fr.addView(fill, new FrameLayout.LayoutParams(0, -1));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(124), dp(3));
+        lp.topMargin = dp(2);
+        lp.bottomMargin = dp(3);
+        parent.addView(fr, lp);
+        return fill;
+    }
+
+    /** 1.5s 刷一次就够：心跳/看门狗都是十几秒、几秒的周期，读太密没意义（界面不可见时停掉） */
+    private final Runnable statusTick = new Runnable() {
+        public void run() {
+            refreshStatus();
+            handler.postDelayed(this, 1500L);
+        }
+    };
+
+    /** 心跳条：填绿色并把秒数紧贴在绿条右侧（放不下就贴右端收住） */
+    private void setBeatBar(float ratio, int color) {
+        if (stBeatFill == null || stBeatBar == null) return;
+        if (ratio < 0f) ratio = 0f;
+        if (ratio > 1f) ratio = 1f;
+        int full = dp(54);
+        int w = (int) (full * ratio);
+        android.view.ViewGroup.LayoutParams lp = stBeatFill.getLayoutParams();
+        if (lp.width != w) {
+            lp.width = w;
+            stBeatFill.setLayoutParams(lp);
+        }
+        android.graphics.drawable.Drawable d = stBeatFill.getBackground();
+        if (d instanceof GradientDrawable) ((GradientDrawable) d).setColor(color);
+
+    }
+
+    private void setBarColor(View fill, int color) {
+        if (fill == null) return;
+        android.graphics.drawable.Drawable d = fill.getBackground();
+        if (d instanceof GradientDrawable) ((GradientDrawable) d).setColor(color);
+    }
+
+    private void setBarRatio(View fill, float ratio) {
+        if (fill == null) return;
+        if (ratio < 0f) ratio = 0f;
+        if (ratio > 1f) ratio = 1f;
+        int full = dp(124);
+        int w = (int) (full * ratio);
+        android.view.ViewGroup.LayoutParams lp = fill.getLayoutParams();
+        if (lp.width != w) {
+            lp.width = w;
+            fill.setLayoutParams(lp);
+        }
+    }
+
+    /** 无障碍已绑定列表里有没有我们自己 */
+    /** 无障碍服务当前是否在系统的绑定列表里（走 accRaw 的 1 秒缓存） */
+    private boolean accBound() {
+        return accOn();
+    }
+
+    private String secs(long ms) {
+        if (ms <= 0) return "无";
+        long v = ms / 1000L;
+        if (v < 0) v = 0;
+        return v + "s";
+    }
+
+    /** 每 2 秒跟着刷新一次，不用重建界面 */
+    private void refreshStatus() {
+        if (stAcc == null) return;
+        long now = System.currentTimeMillis();
+        long beat = prefs.getLong("aliveAt", 0L);
+        long wd = AlarmReceiver.lastWdAt;
+        boolean accOn = accBound();
+        boolean keyOn = prefs.getInt("filterOn", 0) == 1 && accOn;
+        boolean beatOn = beat > 0 && now - beat < 120000L;
+        boolean wdOn = wd > 0 && now - wd < 12000L;
+
+        boolean accNow = accOn();
+        if (accCapView != null) {
+            accCapView.setText(accNow ? "开" : "关");
+            accCapView.setTextColor(accNow ? C_MEM : 0xFFFF9A9A);
+        }
+        if (accKnobView != null) {
+            int targetX = accNow ? accTravel : 0;
+            if (Math.round(accKnobView.getTranslationX()) != targetX) {
+                accKnobView.setTranslationX(targetX);
+            }
+            if (accTrackView != null) {
+                android.graphics.drawable.Drawable d = accTrackView.getBackground();
+                if (d instanceof GradientDrawable) {
+                    GradientDrawable g = (GradientDrawable) d;
+                    g.setColor(accNow ? 0xFF1F4A3A : 0xFF4A2328);
+                    g.setStroke(dp(1), accNow ? C_BD_ON : C_BD_OFF);
+                }
+            }
+        }
+        stAcc.setText(accOn ? "已绑定" : "未绑定");
+        stAcc.setTextColor(accOn ? C_MEM : 0xFFFF6B6B);
+        stKey.setText(keyOn ? "已接管" : "未接管");
+        stKey.setTextColor(keyOn ? C_MEM : 0xFFFF6B6B);
+        long beatAge = beat > 0 ? now - beat : -1;
+        long wdAge = wd > 0 ? now - wd : -1;
+
+        stWd.setText("");
+        stWd.setTextColor(wdOn ? C_MEM : 0xFFFF6B6B);
+        setBeatBar(beatAge < 0 ? 0f : (float) beatAge / (float) BEAT_PERIOD,
+                beatOn ? C_MEM : 0xFFFF6B6B);
+        // 看门狗：4 颗点顺序点亮，走完一轮归零，红灯表示看门狗停了
+        int seq = AlarmReceiver.lastWdSeq % (stWdDots.length + 1);
+        for (int i = 0; i < stWdDots.length; i++) setDot(stWdDots[i], seq > i, wdOn);
+        setBarColor(stBeatFill, beatOn ? C_MEM : 0xFFFF6B6B);
     }
 
     private StateListDrawable sideBg(boolean selected) {
@@ -380,6 +776,13 @@ public class MainActivity extends Activity {
         box.setClickable(true);
 
         boolean sel = homePkgs.get(pkgIndex).equals(target());
+        // 原厂桌面只做展示：留位置但不可聚焦、不可点
+        final boolean blocked = homePkgs.get(pkgIndex).equals(ORIGIN);
+        if (blocked) {
+            box.setFocusable(false);
+            box.setClickable(false);
+            box.setAlpha(0.45f);
+        }
         box.setBackgroundDrawable(sideBg(sel));
 
         final ImageView ico = new ImageView(this);
@@ -390,44 +793,181 @@ public class MainActivity extends Activity {
             if (ir != 0) ico.setImageResource(ir);
             ico.setColorFilter(sel ? C_ICON_ON : C_ICON_OFF, PorterDuff.Mode.SRC_IN);
         }
-        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(19), dp(19));
         ilp.topMargin = dp(6);
         box.addView(ico, ilp);
 
         final TextView tv = new TextView(this);
         tv.setText(homeLabels.get(pkgIndex));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.setTextColor(sel ? 0xFFD6FFE8 : 0xFFFFD9D7);
         tv.setGravity(Gravity.CENTER);
         tv.setMaxLines(1);
+        tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        tv.setMaxWidth(dp(104));
         tv.setIncludeFontPadding(false);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
         tlp.topMargin = dp(3);
         box.addView(tv, tlp);
 
+        TextView run = new TextView(this);
+        run.setText("● 运行中");
+        run.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
+        run.setTextColor(0xFF7CE8B0);
+        run.setGravity(Gravity.CENTER);
+        run.setIncludeFontPadding(false);
+        run.setVisibility(View.GONE);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-2, -2);
+        rlp.topMargin = dp(1);
+        box.addView(run, rlp);
+
         sideBoxes.add(box);
         sideNames.add(tv);
         sideIcos.add(ico);
+        sideRuns.add(run);
 
         box.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 lastFocus = focusId;
-                if (pkgIndex < homePkgs.size()) {
-                    prefs.edit().putString("target", homePkgs.get(pkgIndex)).commit();
+                if (pkgIndex >= homePkgs.size()) return;
+                final String picked = homePkgs.get(pkgIndex);
+                final String label = homeLabels.get(pkgIndex);
+                if (picked.equals(ORIGIN)) return;
+                prefs.edit().putString("lastHome", picked).apply();
+                // 页面进来时已经判过一次进程，这里直接读，不再问系统
+                String running = pageCurrent;
+                if (picked.equals(running)) {
+                    Toast.makeText(MainActivity.this, "「" + label + "」正在运行，当前桌面就是它",
+                            Toast.LENGTH_SHORT).show();
+                    return;
                 }
-                refreshSide();
-                Toast.makeText(MainActivity.this, "目标桌面：" + homeLabels.get(pkgIndex),
-                        Toast.LENGTH_SHORT).show();
+                confirmSwitch(picked, label, running);
             }
         });
         box.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             public void onFocusChange(View v, boolean has) {
-                if (has) lastFocus = focusId;
+                if (has && !focusLock) lastFocus = focusId;
                 float sc = has ? 1.05f : 1f;
                 v.animate().scaleX(sc).scaleY(sc).setDuration(120).start();
             }
         });
         return box;
+    }
+
+    /** 右侧每格按「进程是否在运行」点亮，两个桌面都活着就都亮（是否在前台由左侧「当前桌面」看） */
+    /** 重新判定一次：哪些桌面进程活着、当前桌面是哪个，并点亮右侧各格 */
+    private void markRunning() {
+        refreshHomesAlive();
+        for (int i = 0; i < sideRuns.size() && i < homePkgs.size(); i++) {
+            String p = homePkgs.get(i);
+            TextView t = sideRuns.get(i);
+            // 原厂桌面：既不可选也常驻，打不打标记都没信息量，一律不标
+            if (p.equals(ORIGIN)) {
+                t.setVisibility(View.GONE);
+                continue;
+            }
+            t.setVisibility(aliveHomes.contains(p) ? View.VISIBLE : View.GONE);
+            t.setTextColor(0xFF7CE8B0);
+        }
+    }
+
+    /**
+     * 进程表 + 任务栈两边取并集：这台固件的 getRunningAppProcesses 有时只回自己的进程，
+     * 光靠它会一个桌面都判不出来，所以再用任务栈里的包名补一遍。
+     */
+    private void refreshHomesAlive() {
+        aliveHomes.clear();
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                    getSystemService(ACTIVITY_SERVICE);
+            java.util.List<android.app.ActivityManager.RunningAppProcessInfo> ps =
+                    am.getRunningAppProcesses();
+            if (ps != null) {
+                for (int i = 0; i < ps.size(); i++) {
+                    android.app.ActivityManager.RunningAppProcessInfo pi = ps.get(i);
+                    if (pi == null || pi.processName == null) continue;
+                    String n = pi.processName;
+                    int c = n.indexOf(':');
+                    if (c > 0) n = n.substring(0, c);
+                    aliveHomes.add(n);
+                }
+            }
+        } catch (Throwable t) {
+        }
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                    getSystemService(ACTIVITY_SERVICE);
+            java.util.List<android.app.ActivityManager.RunningTaskInfo> ts = am.getRunningTasks(20);
+            if (ts != null) {
+                for (int i = 0; i < ts.size(); i++) {
+                    android.app.ActivityManager.RunningTaskInfo ti = ts.get(i);
+                    if (ti == null) continue;
+                    if (ti.topActivity != null) {
+                        aliveHomes.add(ti.topActivity.getPackageName());
+                    }
+                    if (ti.baseActivity != null) {
+                        aliveHomes.add(ti.baseActivity.getPackageName());
+                    }
+                }
+            }
+        } catch (Throwable t) {
+        }
+        // 第三个来源：直接扫 /proc，绕开系统对进程/任务列表的限制
+        try {
+            String[] names = new java.io.File("/proc").list();
+            if (names != null) {
+                for (int i = 0; i < names.length; i++) {
+                    String n = names[i];
+                    if (n == null || n.length() == 0) continue;
+                    char c0 = n.charAt(0);
+                    if (c0 < '0' || c0 > '9') continue;
+                    try {
+                        byte[] buf = new byte[256];
+                        java.io.FileInputStream in = new java.io.FileInputStream("/proc/" + n + "/cmdline");
+                        int r = in.read(buf);
+                        in.close();
+                        if (r <= 0) continue;
+                        String cmd = new String(buf, 0, r).trim();
+                        int z = cmd.indexOf('\u0000');
+                        if (z > 0) cmd = cmd.substring(0, z);
+                        int c2 = cmd.indexOf(':');
+                        if (c2 > 0) cmd = cmd.substring(0, c2);
+                        if (cmd.length() > 0) aliveHomes.add(cmd);
+                    } catch (Throwable t) {
+                    }
+                }
+            }
+        } catch (Throwable t) {
+        }
+        aliveHomes.remove(getPackageName());
+        // 当前桌面：按右侧栏顺序取第一个活着的三方桌面，都没有才认原厂
+        pageCurrent = null;
+        for (int i = 0; i < homePkgs.size(); i++) {
+            String p = homePkgs.get(i);
+            if (p.equals(ORIGIN)) continue;
+            if (aliveHomes.contains(p)) {
+                pageCurrent = p;
+                break;
+            }
+        }
+        if (pageCurrent == null && aliveHomes.contains(ORIGIN)) pageCurrent = ORIGIN;
+    }
+
+    /** 关掉除 keep、原厂、自己以外的所有桌面进程 */
+    private void killOtherDesktops(String keep) {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                    getSystemService(ACTIVITY_SERVICE);
+            for (int i = 0; i < homePkgs.size(); i++) {
+                String p = homePkgs.get(i);
+                if (p.equals(keep) || p.equals(ORIGIN) || p.equals(getPackageName())) continue;
+                if (!aliveHomes.contains(p)) continue;
+                am.killBackgroundProcesses(p);
+                aliveHomes.remove(p);
+                OpLog.add(this, "关掉桌面 " + labelOf(p));
+            }
+        } catch (Throwable t) {
+        }
     }
 
     /** 只改颜色和文字，不重建界面：焦点不动、切换即时可见 */
@@ -448,6 +988,99 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String labelOf(String pkg) {
+        if (pkg == null) return "未知";
+        int i = homePkgs.indexOf(pkg);
+        return i >= 0 && i < homeLabels.size() ? homeLabels.get(i) : pkg;
+    }
+
+    /** 点了一个跟现在不一样的桌面：先弹确认框（自绘，用 app 的焦点样式，系统按钮看不出选中） */
+    private void confirmSwitch(final String pkg, final String label, final String running) {
+        final android.app.Dialog dlg = new android.app.Dialog(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.setPadding(dp(30), dp(22), dp(30), dp(18));
+        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[] { 0xFF232C4A, 0xFF121826 });
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(2), 0xFF4C639E);
+        box.setBackgroundDrawable(bg);
+
+        TextView t = new TextView(this);
+        t.setText("切换到「" + label + "」桌面？");
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        t.setTextColor(C_NAME);
+        t.setGravity(Gravity.CENTER);
+        t.setIncludeFontPadding(false);
+        box.addView(t);
+
+        TextView m = new TextView(this);
+        m.setText("当前桌面：" + (running == null ? "系统桌面"
+                : (running.equals(ORIGIN) ? "系统桌面" : labelOf(running)))
+                + "\n切换后会打开「" + label + "」，并关掉当前桌面。");
+        m.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        m.setTextColor(0xFF9FB0CC);
+        m.setGravity(Gravity.CENTER);
+        m.setLineSpacing(dp(4), 1f);
+        m.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-2, -2);
+        mlp.topMargin = dp(10);
+        mlp.bottomMargin = dp(16);
+        box.addView(m, mlp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+        TextView cancel = smallBtn("取消");
+        LinearLayout.LayoutParams c1 = new LinearLayout.LayoutParams(dp(112), dp(46));
+        c1.rightMargin = dp(10);
+        row.addView(cancel, c1);
+        final TextView ok = smallBtn("切换");
+        ok.setTextColor(0xFF7CE8B0);
+        LinearLayout.LayoutParams c2 = new LinearLayout.LayoutParams(dp(112), dp(46));
+        c2.leftMargin = dp(10);
+        row.addView(ok, c2);
+        box.addView(row);
+
+        cancel.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                dlg.dismiss();
+            }
+        });
+        ok.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                dlg.dismiss();
+                switchToDesktop(pkg, label, running);
+            }
+        });
+
+        dlg.setContentView(box);
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        }
+        dlg.show();
+        ok.requestFocus();
+    }
+
+    /** 切桌面：改目标 -> 拉起新桌面 -> 延时关掉旧桌面 */
+    private void switchToDesktop(final String pkg, String label, final String running) {
+        prevTarget = running;
+        prefs.edit().putString("prevTarget", running == null ? "" : running)
+                .putString("target", pkg).putString("lastHome", pkg).apply();
+        refreshSide();
+        final boolean alive = aliveHomes.contains(pkg);
+        OpLog.add(this, "切桌面→" + label + (alive ? "（已在运行，直接切前台）" : ""));
+        // 不管在不在运行：拉起/切前台的，2.5 秒后统一把其它三方桌面关掉（原厂和自己不动）
+        launchTarget();
+        handler.postDelayed(new Runnable() {
+            public void run() {
+                killOtherDesktops(pkg);
+                markRunning();
+            }
+        }, 2500L);
+    }
+
     /** 一条细进度条：label + 轨道 + 数值 */
     private View barRow(String label, int color, View[] outFill, View[] outSpace, TextView[] outVal) {
         LinearLayout row = new LinearLayout(this);
@@ -456,19 +1089,19 @@ public class MainActivity extends Activity {
 
         TextView lb = new TextView(this);
         lb.setText(label);
-        lb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        lb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         lb.setTextColor(C_DETAIL);
         lb.setIncludeFontPadding(false);
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(34), -2);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(42), -2);
         row.addView(lb, llp);
 
         LinearLayout track = new LinearLayout(this);
         track.setOrientation(LinearLayout.HORIZONTAL);
         GradientDrawable tbg = new GradientDrawable();
         tbg.setColor(C_BARBG);
-        tbg.setCornerRadius(dp(3));
+        tbg.setCornerRadius(dp(4));
         track.setBackgroundDrawable(tbg);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, dp(6), 1f);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, dp(8), 1f);
         tlp.leftMargin = dp(6);
         tlp.rightMargin = dp(8);
         row.addView(track, tlp);
@@ -476,7 +1109,7 @@ public class MainActivity extends Activity {
         View fill = new View(this);
         GradientDrawable fbg = new GradientDrawable();
         fbg.setColor(color);
-        fbg.setCornerRadius(dp(3));
+        fbg.setCornerRadius(dp(4));
         fill.setBackgroundDrawable(fbg);
         track.addView(fill, new LinearLayout.LayoutParams(0, -1, 0.4f));
 
@@ -485,11 +1118,11 @@ public class MainActivity extends Activity {
 
         TextView val = new TextView(this);
         val.setText("--");
-        val.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        val.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         val.setTextColor(C_DETAIL);
         val.setGravity(Gravity.RIGHT);
         val.setIncludeFontPadding(false);
-        row.addView(val, new LinearLayout.LayoutParams(dp(96), -2));
+        row.addView(val, new LinearLayout.LayoutParams(dp(116), -2));
 
         outFill[0] = fill;
         outSpace[0] = space;
@@ -503,12 +1136,15 @@ public class MainActivity extends Activity {
         sideBoxes.clear();
         sideNames.clear();
         sideIcos.clear();
+        sideRuns.clear();
+
         targetCapView = null;
 
         loadHomes();
-        prefs.edit().putString("target", pickTarget()).commit();
+        prefs.edit().putString("target", pickTarget()).apply();
 
         boolean acc = accOn();
+        boolean rescueOn = rescueOn();
         boolean storm = prefs.getBoolean("storm", true);
         int mode = prefs.getInt("mode", 1);
         int delay = prefs.getInt("delay", 2);
@@ -534,7 +1170,25 @@ public class MainActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
         title.setShadowLayer(14f, 0f, 0f, 0xAA8FE8FF);
-        root.addView(title);
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER);
+        titleRow.setClipChildren(false);
+        titleRow.addView(title);
+
+        TextView verTitle = new TextView(this);
+        verTitle.setText("v" + versionName());
+        verTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        verTitle.setTextColor(C_DETAIL);
+        verTitle.setIncludeFontPadding(false);
+        verTitle.setGravity(Gravity.BOTTOM);
+        LinearLayout.LayoutParams vtlp = new LinearLayout.LayoutParams(-2, -2);
+        vtlp.leftMargin = dp(10);
+        vtlp.bottomMargin = dp(6);
+        titleRow.addView(verTitle, vtlp);
+
+        root.addView(titleRow);
 
         LinearLayout subRow = new LinearLayout(this);
         subRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -559,35 +1213,39 @@ public class MainActivity extends Activity {
         root.addView(subRow, srp);
 
         String[] names = new String[] {
-            "无障碍服务", "目标桌面", "启动延迟",
-            "守护模式", "卡死自修", "返回桌面",
-            "开关ADB", "原生设置", "无障碍设置"
+            "无障碍服务", "启动延迟", "守护模式",
+            "无障碍设置", "系统设置", "原生设置",
+            "急救开关", "卡死自修", "开关ADB"
         };
         String[] caps = new String[] {
             acc ? "开" : "关",
-            targetLabel() + "（" + (targetIndex() + 1) + "/" + Math.max(1, homePkgs.size()) + "）",
             delay + " 秒",
             mode == 1 ? "常驻" : "仅开机一次",
+            "系统页",
+            "原厂设置",
+            "安卓设置",
+            rescueOn ? "开" : "关",
             storm ? "开" : "关",
-            "进入三方桌面",
-            adb == 1 ? "开" : "关",
-            "系统设置",
-            "系统页"
+            adb == 1 ? "开" : "关"
         };
         int[] kinds = new int[] {
-            acc ? 1 : 2, 0, 0,
-            mode == 1 ? 1 : 2, storm ? 1 : 2, 0,
-            adb == 1 ? 1 : 2, 0, 0
+            acc ? 1 : 2, 0,
+            mode == 1 ? 1 : 2, 0,
+            0,
+            0,
+            rescueOn ? 1 : 2, storm ? 1 : 2, adb == 1 ? 1 : 2
         };
         String[] icons = new String[] {
-            "ic_person", "ic_home", "ic_reboot",
-            "ic_shield_on", "ic_power", "ic_apps",
-            "ic_code", "ic_gear", "ic_sliders"
+            "ic_person", "ic_reboot", "ic_shield_on",
+            "ic_sliders", "ic_gear", "ic_apps",
+            "ic_power", "ic_shield_off", "ic_code"
         };
 
         int cw = dp(168), ch = dp(82), gx = dp(14), gy = dp(8);
-        View[] cells = new View[9];
-        for (int r = 0; r < 3; r++) {
+        int total = names.length;
+        int rows = (total + 2) / 3;
+        View[] cells = new View[total];
+        for (int r = 0; r < rows; r++) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -599,6 +1257,7 @@ public class MainActivity extends Activity {
             root.addView(row, rlp);
             for (int c = 0; c < 3; c++) {
                 int idx = r * 3 + c;
+                if (idx >= total) break;
                 View cellView = cell(idx, icons[idx], names[idx], caps[idx], kinds[idx]);
                 LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(cw, ch);
                 clp.leftMargin = gx / 2;
@@ -612,13 +1271,13 @@ public class MainActivity extends Activity {
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.VERTICAL);
         bottom.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(420), -2);
-        blp.topMargin = dp(6);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(470), -2);
+        blp.topMargin = dp(20);
         root.addView(bottom, blp);
 
         ipView = new TextView(this);
         ipView.setText("IP " + getIp());
-        ipView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        ipView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         ipView.setTextColor(C_IP);
         ipView.setGravity(Gravity.CENTER);
         ipView.setIncludeFontPadding(false);
@@ -642,6 +1301,7 @@ public class MainActivity extends Activity {
         stoSpace = ss[0];
         stoVal = sv[0];
 
+
         // 右侧贴边竖排：所有桌面，点一下直接切过去
         LinearLayout side = new LinearLayout(this);
         side.setOrientation(LinearLayout.VERTICAL);
@@ -662,10 +1322,74 @@ public class MainActivity extends Activity {
 
         for (int i = 0; i < homePkgs.size(); i++) {
             View sc = sideCell(9 + i, i);
-            LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(dp(118), dp(62));
+            LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(dp(118), dp(65));
             sp.bottomMargin = dp(8);
             side.addView(sc, sp);
         }
+
+        // 左侧贴边：操作日志（只读、最多 10 行、一行一条、不可选中）
+        LinearLayout logCol = new LinearLayout(this);
+        logCol.setOrientation(LinearLayout.VERTICAL);
+        logCol.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        // 运行状态：只列主功能区看不出来的四项，绿=在跑，红=没跑
+        TextView stHead = new TextView(this);
+        stHead.setText("运 行 状 态");
+        stHead.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        stHead.setTextColor(C_SUB);
+        stHead.setGravity(Gravity.CENTER);
+        stHead.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams sthlp = new LinearLayout.LayoutParams(-2, -2);
+        sthlp.bottomMargin = dp(4);
+        logCol.addView(stHead, sthlp);
+
+        stAcc = statusRow(logCol, "守护绑定");
+        stKey = statusRow(logCol, "按键过滤");
+        heartbeatRow(logCol);
+        stWd = statusRow(logCol, "看门狗");
+        LinearLayout wdRow = lastStatusRow;
+        if (wdRow != null) {
+            for (int i = 0; i < stWdDots.length; i++) {
+                stWdDots[i] = dotView();
+                wdRow.addView(stWdDots[i], dotLp());
+            }
+        }
+        refreshStatus();
+        handler.removeCallbacks(statusTick);
+        handler.post(statusTick);
+
+        View sepLog = new View(this);
+        sepLog.setBackgroundColor(C_LINE);
+        LinearLayout.LayoutParams seplp = new LinearLayout.LayoutParams(dp(96), dp(1));
+        seplp.bottomMargin = dp(6);
+        logCol.addView(sepLog, seplp);
+
+        TextView logTitle = new TextView(this);
+        logTitle.setText("操 作 日 志");
+        logTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        logTitle.setTextColor(C_SUB);
+        logTitle.setGravity(Gravity.CENTER);
+        logTitle.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams lolp = new LinearLayout.LayoutParams(-2, -2);
+        lolp.bottomMargin = dp(5);
+        logCol.addView(logTitle, lolp);
+
+        ArrayList<String> logs = OpLog.lines(this);
+        if (logs.isEmpty()) {
+            TextView empty = logLineView("暂无记录");
+            empty.setTextColor(C_DETAIL);
+            logCol.addView(empty);
+        } else {
+            for (int i = 0; i < logs.size(); i++) {
+                logCol.addView(logLineView(logs.get(i)));
+            }
+        }
+
+        FrameLayout.LayoutParams logFp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        logFp.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
+        logFp.leftMargin = dp(6);
+        frame.addView(logCol, logFp);
 
         FrameLayout.LayoutParams mainLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
@@ -678,17 +1402,36 @@ public class MainActivity extends Activity {
         sideFp.rightMargin = dp(6);
         frame.addView(side, sideFp);
 
+        // 桌面栏的顶和主网格第一行对齐（主网格的高度随标题、进度条变化，所以排完版再量一次）
+        final View sideRoot = side;
+        final View firstCell = cells[0];
+        if (firstCell != null) {
+            side.post(new Runnable() {
+                public void run() {
+                    int[] a = new int[2];
+                    int[] b = new int[2];
+                    firstCell.getLocationInWindow(a);
+                    sideRoot.getLocationInWindow(b);
+                    sideRoot.setTranslationY(a[1] - b[1]);
+                }
+            });
+        }
+
+        focusLock = true;
         setContentView(frame);
 
         View toFocus = null;
         if (lastFocus >= 9) {
             int si = lastFocus - 9;
             if (si < sideBoxes.size()) toFocus = sideBoxes.get(si);
-        } else if (lastFocus >= 0 && lastFocus < 9) {
+        } else if (lastFocus >= 0 && lastFocus < cells.length) {
             toFocus = cells[lastFocus];
         }
-        if (toFocus == null) toFocus = cells[0];
+        if (toFocus == null) toFocus = cells.length > 4 ? cells[4] : cells[0];
         if (toFocus != null) toFocus.requestFocus();
+        handler.postDelayed(new Runnable() {
+            public void run() { focusLock = false; }
+        }, 700L);
     }
 
     // ---------- 取数 ----------
@@ -703,6 +1446,7 @@ public class MainActivity extends Activity {
                     setBar(memFill, memSpace, r);
                     memVal.setText(gb(total - avail) + " / " + gb(total));
                 }
+                refreshStatus();
                 long[] st = storage();
                 if (st[1] > 0) {
                     float r = (float) (st[1] - st[0]) / (float) st[1];
@@ -820,50 +1564,125 @@ public class MainActivity extends Activity {
 
     // ---------- 交互 ----------
 
+    /** 急救总开关：关掉后守护不干活、开机不自愈、无障碍条目也摘掉 */
+    private boolean rescueOn() {
+        return prefs.getInt("enable", 1) == 1;
+    }
+
+    private void setRescueOn(boolean on) {
+        prefs.edit().putInt("enable", on ? 1 : 0).apply();
+        setSuppress();
+        writeAcc(on);
+        if (on) GuardService.scheduleWatchdog(this);
+    }
+
+    /** 告诉守护：接下来 3 秒别动手（刚改过无障碍，焦点窗口还在乱） */
+    private void setSuppress() {
+        try {
+            prefs.edit().putLong("suppressUntil", System.currentTimeMillis() + 3000L).apply();
+        } catch (Throwable t) {
+        }
+    }
+
     private void handle(int idx) {
         switch (idx) {
             case 0: {
                 boolean on = accOn();
+                setSuppress();
                 if (writeAcc(!on)) {
+                    OpLog.add(this, !on ? "开无障碍" : "关无障碍");
                     toast(!on ? "已开启无障碍服务" : "已关闭无障碍服务");
                 } else {
                     toast("写入失败：需要 adb 授予 WRITE_SECURE_SETTINGS");
                 }
-                buildUi();
+                // 别立刻重建界面，等系统把绑定抖完
+                handler.postDelayed(new Runnable() {
+                    public void run() {
+                        buildUi();
+                    }
+                }, 260L);
                 break;
             }
-            case 1: {
-                if (homePkgs.isEmpty()) {
-                    toast("没找到可用的桌面应用");
-                    break;
-                }
-                int next = (targetIndex() + 1) % homePkgs.size();
-                prefs.edit().putString("target", homePkgs.get(next)).commit();
-                refreshSide();
-                Toast.makeText(this, "目标桌面：" + homeLabels.get(next), Toast.LENGTH_SHORT).show();
-                break;
-            }
-            case 2:
+            case 1:
                 delayDialog();
                 break;
-            case 3: {
+            case 2: {
                 int cur = prefs.getInt("mode", 1);
-                prefs.edit().putInt("mode", cur == 1 ? 0 : 1).commit();
+                prefs.edit().putInt("mode", cur == 1 ? 0 : 1).apply();
+                OpLog.add(this, cur == 1 ? "守护→仅开机一次" : "守护→常驻");
                 toast(cur == 1 ? "守护模式：仅开机一次" : "守护模式：常驻");
                 buildUi();
                 break;
             }
+            case 3: {
+                // 无障碍设置页；返回键回到本页
+                setSuppress();
+                try {
+                    startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                    OpLog.add(MainActivity.this, "跳无障碍设置");
+                } catch (Throwable t) {
+                    toast("打不开无障碍设置");
+                }
+                break;
+            }
             case 4: {
+                // 原厂设置（com.huawei.settings）；返回键回到本页
+                OpLog.add(this, "跳系统设置");
+                setSuppress();
+                boolean ok = false;
+                try {
+                    Intent i = new Intent(Intent.ACTION_MAIN);
+                    i.setClassName(VENDOR_SETTINGS_PKG, "com.huawei.settings.SettingsMainActivity");
+                    startActivity(i);
+                    ok = true;
+                } catch (Throwable t) {
+                    ok = false;
+                }
+                if (!ok) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_SETTINGS));
+                        ok = true;
+                    } catch (Throwable t2) {
+                    }
+                }
+                if (!ok) toast("打不开系统设置");
+                break;
+            }
+            case 5: {
+                OpLog.add(this, "跳原生设置");
+                setSuppress();
+                try {
+                    // 不加 NEW_TASK：留在同一个任务栈里，返回键能回到急救界面
+                    Intent i = new Intent(Intent.ACTION_MAIN);
+                    i.setClassName(SETTINGS_PKG, "com.android.settings.Settings");
+                    startActivity(i);
+                } catch (Throwable t) {
+                    toast("打不开系统设置");
+                }
+                break;
+            }
+            case 6: {
+                boolean on = rescueOn();
+                setRescueOn(!on);
+                OpLog.add(this, on ? "关急救" : "开急救");
+                toast(on ? "急救已关闭：守护停止，无障碍已摘除"
+                        : "急救已开启：守护 + 开机自愈");
+                handler.postDelayed(new Runnable() {
+                    public void run() {
+                        buildUi();
+                    }
+                }, 260L);
+                break;
+            }
+            case 7: {
                 boolean cur = prefs.getBoolean("storm", true);
-                prefs.edit().putBoolean("storm", !cur).commit();
+                prefs.edit().putBoolean("storm", !cur).apply();
+                OpLog.add(this, cur ? "关自修" : "开自修");
                 toast(cur ? "卡死自修：关（内存吃紧也直接拉起）" : "卡死自修：开（吃紧先修复再拉起）");
                 buildUi();
                 break;
             }
-            case 5:
-                launchTarget();
-                break;
-            case 6: {
+            case 8: {
                 int cur = adbState();
                 int next = cur == 1 ? 0 : 1;
                 boolean ok = false;
@@ -871,32 +1690,10 @@ public class MainActivity extends Activity {
                     ok = Settings.Global.putInt(getContentResolver(), "adb_enabled", next);
                 } catch (Throwable t) {
                 }
+                OpLog.add(this, ok ? (next == 1 ? "开ADB" : "关ADB") : "改ADB失败");
                 toast(ok ? (next == 1 ? "adb 已开启（重启后生效）" : "adb 已关闭（重启后生效）")
                         : "写入失败：无权限");
                 buildUi();
-                break;
-            }
-            case 7: {
-                try {
-                    Intent i = new Intent(Intent.ACTION_MAIN);
-                    i.setClassName(SETTINGS_PKG, "com.android.settings.Settings");
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(i);
-                    finish();
-                } catch (Throwable t) {
-                    toast("打不开系统设置");
-                }
-                break;
-            }
-            case 8: {
-                try {
-                    Intent i = new Intent("android.settings.ACCESSIBILITY_SETTINGS");
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(i);
-                    finish();
-                } catch (Throwable t) {
-                    toast("打不开无障碍设置");
-                }
                 break;
             }
             default:
@@ -985,7 +1782,8 @@ public class MainActivity extends Activity {
         });
         ok.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                prefs.edit().putInt("delay", val[0]).commit();
+                prefs.edit().putInt("delay", val[0]).apply();
+                OpLog.add(MainActivity.this, "延迟→" + val[0] + "秒");
                 dlg.dismiss();
                 toast("启动延迟：" + val[0] + " 秒");
                 buildUi();
@@ -1067,6 +1865,32 @@ public class MainActivity extends Activity {
      * 重定向到默认桌面的问题）；目标不可用时依次退到其它三方桌面、原厂桌面。
      * 全都不行就留在本页并提示，绝不静默落到系统桌面。
      */
+    /**
+     * 退出急救：先点名拉起当前选中的桌面，再关掉之前那个桌面进程，最后收掉本页。
+     * 先杀旧桌面会让系统把原厂桌面顶上来闪一下，所以杀的动作排在新桌面起来之后。
+     */
+    private void exitToDesktop() {
+        final String now = target();
+        final String old = prefs.getString("prevTarget", prevTarget);
+        prefs.edit().putString("prevTarget", now).apply();
+        boolean needKill = old != null && old.length() > 0
+                && !old.equals(now) && !old.equals(ORIGIN) && !old.equals(getPackageName());
+        if (needKill) {
+            handler.postDelayed(new Runnable() {
+                public void run() {
+                    try {
+                        android.app.ActivityManager am = (android.app.ActivityManager)
+                                getSystemService(ACTIVITY_SERVICE);
+                        am.killBackgroundProcesses(old);
+                        OpLog.add(MainActivity.this, "关掉旧桌面");
+                    } catch (Throwable t) {
+                    }
+                }
+            }, 1500L);
+        }
+        launchTarget();
+    }
+
     private void launchTarget() {
         String t = target();
         Intent i = launcherIntentFor(t);
@@ -1106,7 +1930,13 @@ public class MainActivity extends Activity {
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
         if (e.getAction() == KeyEvent.ACTION_DOWN && e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-            launchTarget();
+            long now = System.currentTimeMillis();
+            if (now - lastBackAt <= 2000L) {
+                exitToDesktop();
+            } else {
+                lastBackAt = now;
+                toast("再按一次返回键退出");
+            }
             return true;
         }
         return super.dispatchKeyEvent(e);
@@ -1117,9 +1947,33 @@ public class MainActivity extends Activity {
         super.onResume();
         buildUi();
         if (memFill != null) startTick();
+        handler.removeCallbacks(statusTick);
+        handler.post(statusTick);
+        // 运行中标记：进急救刷一次，3 秒后再补一次（桌面可能刚被拉起，进程还没就位）
+        handler.removeCallbacks(runRefreshTick);
+        markRunning();
+        handler.postDelayed(runRefreshTick, 3000L);
         if (!repairedOnce) {
             repairedOnce = true;
-            autoRepair();
+            // 讯飞那两条无障碍会自动被写回来，且会吞掉遥控按键：进来先清一遍
+            if (rescueOn() && GuardService.enforceSelfOnly(this)) {
+                OpLog.add(this, "清理其它无障碍");
+                dropAccCache();
+            }
+            // 覆盖安装后系统会把我们的无障碍条目摘掉：急救开着就自动写回一次
+            if (rescueOn() && !accOn()) {
+                setSuppress();
+                if (writeAcc(true)) {
+                    OpLog.add(this, "急救自动重绑");
+                    handler.postDelayed(new Runnable() {
+                        public void run() {
+                            buildUi();
+                        }
+                    }, 350L);
+                }
+            } else {
+                autoRepair();
+            }
         }
     }
 
@@ -1130,18 +1984,30 @@ public class MainActivity extends Activity {
      */
     private void autoRepair() {
         if (!accOn()) return;
+        final ContentResolver cr = getContentResolver();
+        setSuppress();
         try {
-            Settings.Secure.putInt(getContentResolver(), "accessibility_enabled", 0);
-            Thread.sleep(400L);
-            Settings.Secure.putInt(getContentResolver(), "accessibility_enabled", 1);
-            toast("已刷新无障碍绑定");
+            Settings.Secure.putInt(cr, "accessibility_enabled", 0);
         } catch (Throwable t) {
+            return;
         }
+        // 400ms 后写回，不在主线程睡，避免界面卡住 / 被判无响应
+        handler.postDelayed(new Runnable() {
+            public void run() {
+                try {
+                    Settings.Secure.putInt(cr, "accessibility_enabled", 1);
+                    OpLog.add(MainActivity.this, "刷新无障碍绑定");
+                    toast("已刷新无障碍绑定");
+                } catch (Throwable t) {
+                }
+            }
+        }, 400L);
     }
 
     @Override
     public void onPause() {
         super.onPause();
         stopTick();
+        handler.removeCallbacks(statusTick);
     }
 }

@@ -47,6 +47,10 @@ public class BootService extends Service {
     }
 
     private void tick() {
+        if (prefs().getInt("enable", 1) != 1) {
+            stopSelf();
+            return;
+        }
         int delay = prefs().getInt("delay", 20);
         long now = System.currentTimeMillis();
 
