@@ -30,10 +30,14 @@ public class AlarmReceiver extends BroadcastReceiver {
      * 万一进程连着无障碍绑定一起被系统清掉，靠它把闹钟链接上。
      * 亮屏广播是动态注册的，服务死了就收不到，所以这张网不能没有。
      */
-    private static final long SCREEN_OFF_WD_MS = 600000L;
+    // 灭屏期间的保命跳：不能取消（进程被杀要靠它复活），但也没必要 10 分钟才醒一次——
+    // 亮屏广播在进程已死时收不到，这一段就是「亮屏后最迟多久恢复」的上限
+    private static final long SCREEN_OFF_WD_MS = 180000L;
     /** 看门狗最近一跳的时刻与计数：只放内存，界面直接读，避免每 2 秒写一次盘 */
     public static volatile long lastWdAt = 0L;
     public static volatile int lastWdSeq = 0;
+    /** 最近一次补绑/修复的时刻：之后 1 分钟看门狗上紧到 3 秒，稳定后再回 5 秒 */
+    private static long lastRepairAt = 0L;
     /** 讯飞无障碍清洗节流（看门狗 2 秒一跳，别每次都读系统设置） */
     private static long lastPurgeAt = 0L;
 
@@ -50,33 +54,22 @@ public class AlarmReceiver extends BroadcastReceiver {
             String target = p.getString("target", "app.orchard.tv");
             Log.i(TAG, "alarm step " + step);
             // 待机（灭屏）时除了看门狗续命什么都不做，亮屏后自然恢复
-            boolean screenOn = GuardService.isScreenOn(ctx)
-                    || GuardService.musicActive(ctx);   // 灭屏但还在放声音，照常干活
+            // 亮屏状态只问一次系统，后面直接用（原来这一跳要问两次，白搭一次 IPC）
+            boolean onScreen = GuardService.isScreenOn(ctx);
+            boolean screenOn = onScreen || GuardService.musicActive(ctx);   // 灭屏但还在放声音，照常干活
             if (!screenOn && step != STEP_WATCHDOG) {
                 // 灭屏期间的开机/回桌面/清后台一类动作全部留到亮屏再做
                 Log.i(TAG, "screen off, skip step " + step);
                 return;
             }
             switch (step) {
-                case 1:
-                    setMine(ctx, false);
-                    break;
-                case 2:
-                    setMine(ctx, true);
-                    break;
-                case 3:
-                    if (!alive(p)) setMine(ctx, false);
-                    break;
-                case 4:
-                    if (!alive(p)) setMine(ctx, true);
-                    launch(ctx, target);
-                    break;
-                case 5:
-                    if (!alive(p)) launch(ctx, target);
-                    break;
                 case STEP_WATCHDOG:
                     lastWdAt = System.currentTimeMillis();
                     if (++lastWdSeq > 100) lastWdSeq = 0;
+                    // 每跳自己核对一次亮灭屏并喂给守护：广播丢了也不会一直停工
+                    // （亮灭屏上面已经问过一次系统，这里直接复用，不多花一次 IPC）
+                    boolean nowOn = onScreen;
+                    GuardService.notifyScreenState(nowOn);
                     if (!screenOn) {
                         rearmWatchdog(ctx, SCREEN_OFF_WD_MS);
                         break;
@@ -85,25 +78,55 @@ public class AlarmReceiver extends BroadcastReceiver {
                         lastPurgeAt = lastWdAt;
                         if (GuardService.enforceSelfOnly(ctx)) OpLog.add(ctx, "清理其它无障碍");
                     }
-                    // 直接问系统「我们的无障碍服务还在跑吗」，不依赖心跳文件，
+                    // 急救界面正在前台，或者刚改过无障碍（维护窗口）：这一轮什么都别做，
+                    // 否则重绑 / 拉桌面会把急救顶到后台，用户看到的就是「闪退」
+                    if (selfUiActive(p) || maintain(p)) {
+                        rearmWatchdog(ctx, 3000L);
+                        break;
+                    }
+                    // 服务对象在同一个进程里，先看它最准；没有服务对象时才问系统兜底，
                     // 进程被固件 SIGKILL 时也能立刻发现并重绑 + 拉回三方桌面
-                    if (!guardRunning(ctx) || !alive(p)) {
+                    if (!GuardService.isBound() && !guardRunning(ctx)) {
+                        // 刚开机的前 12 秒只补绑、不抢拉桌面：固件在原厂桌面绘制完成那一刻会
+                        // 清一次后台，这时候拉三方桌面会被杀掉再重拉，画面抖。桌面交给守护自己的开机链
+                        long bootAt = p.getLong("bootAt", 0L);
+                        if (bootAt > 0L && System.currentTimeMillis() - bootAt < 12000L) {
+                            Log.w(TAG, "watchdog: boot grace, rebind only");
+                            OpLog.add(ctx, "看门狗重绑");
+                            setMine(ctx, true);
+                            rearmWatchdog(ctx, 3000L);
+                            break;
+                        }
                         Log.w(TAG, "watchdog: guard dead, rebind + relaunch");
+                        OpLog.add(ctx, "看门狗重绑");
+                        setMine(ctx, true);
+                        launch(ctx, target);
+                    } else if (!alive(p) && !GuardService.isBound()) {
+                        Log.w(TAG, "watchdog: heartbeat stale, rebind + relaunch");
                         OpLog.add(ctx, "看门狗重绑");
                         setMine(ctx, true);
                         launch(ctx, target);
                     } else {
                         Log.i(TAG, "watchdog: guard alive");
                     }
-                    // 5 秒后再挂下一次（setRepeating 的间隔在 4.4+ 会被钳到 60 秒，用不了）
-                    rearmWatchdog(ctx, 2000L);
+                    // 稳定态 5 秒一跳就够（卡死最迟 5 秒内被发现），刚补绑过的那 1 分钟里
+                    // 上紧回 3 秒——修完往往还会再被清一次，这段才是真需要快的时候
+                    rearmWatchdog(ctx, System.currentTimeMillis() - lastRepairAt < 60000L ? 3000L : 5000L);
                     break;
                 case 11:
-                    // 原厂桌面自带「清后台」：刚拉起的桌面常被一起杀掉，这里补一次
+                    // 原厂桌面自带「清后台」：刚拉起的桌面常被一起杀掉，这里补一次。
+                    // 但只有「前台还停在原厂桌面或读不到」时才补——否则桌面已经起来了，
+                    // 再 START 一次会让它重建，画面反而抖
                     if (intent != null && intent.getStringExtra("target") != null) {
                         target = intent.getStringExtra("target");
                     }
                     if (!alive(p)) setMine(ctx, true);
+                    String vfg = GuardService.lastFg();
+                    if (vfg != null && !GuardService.ORIGIN.equals(vfg)
+                            && !GuardService.SELF.equals(vfg)) {
+                        Log.i(TAG, "verify skip, foreground " + vfg);
+                        break;
+                    }
                     launch(ctx, target);
                     Log.i(TAG, "verify relaunch " + target);
                     break;
@@ -155,30 +178,7 @@ public class AlarmReceiver extends BroadcastReceiver {
 
     /** 目标桌面的真实入口：优先它声明为 HOME 的 Activity，再退 LAUNCHER/INFO 入口 */
     private Intent launcherIntentFor(Context ctx, String pkg) {
-        if (pkg == null || pkg.length() == 0) return null;
-        try {
-            Intent q = new Intent(Intent.ACTION_MAIN);
-            q.addCategory(Intent.CATEGORY_HOME);
-            java.util.List<android.content.pm.ResolveInfo> ris =
-                    ctx.getPackageManager().queryIntentActivities(q, 0);
-            if (ris != null) {
-                for (int k = 0; k < ris.size(); k++) {
-                    android.content.pm.ResolveInfo ri = ris.get(k);
-                    if (ri == null || ri.activityInfo == null) continue;
-                    if (pkg.equals(ri.activityInfo.packageName)) {
-                        Intent i = new Intent(Intent.ACTION_MAIN);
-                        i.setClassName(ri.activityInfo.packageName, ri.activityInfo.name);
-                        return i;
-                    }
-                }
-            }
-        } catch (Throwable t) {
-        }
-        try {
-            return ctx.getPackageManager().getLaunchIntentForPackage(pkg);
-        } catch (Throwable t) {
-            return null;
-        }
+        return Launcher.intentFor(ctx, pkg);
     }
 
     /** 单发闹钟串起来当看门狗：setRepeating 的间隔会被系统钳到 60 秒 */
@@ -247,6 +247,17 @@ public class AlarmReceiver extends BroadcastReceiver {
         return at > 0 && System.currentTimeMillis() - at < 35000L;
     }
 
+    /** 急救界面是不是刚在前台（界面在的时候每 4 秒写一次时间戳） */
+    private boolean selfUiActive(SharedPreferences p) {
+        long at = p.getLong("selfUiAt", 0L);
+        return at > 0 && System.currentTimeMillis() - at < 15000L;
+    }
+
+    /** 刚改过无障碍的抑制窗口：这几秒里别重绑、别拉桌面 */
+    private boolean maintain(SharedPreferences p) {
+        return System.currentTimeMillis() < p.getLong("suppressUntil", 0L);
+    }
+
     private void setMine(Context ctx, boolean on) {
         try {
             ContentResolver cr = ctx.getContentResolver();
@@ -271,7 +282,10 @@ public class AlarmReceiver extends BroadcastReceiver {
             }
             Settings.Secure.putString(cr, "enabled_accessibility_services", val);
             Settings.Secure.putInt(cr, "accessibility_enabled", val.length() > 0 ? 1 : 0);
-            if (on) rebind(cr);
+            if (on) {
+                lastRepairAt = System.currentTimeMillis();
+                rebind(cr);
+            }
             Log.i(TAG, "setMine " + on + " -> " + val);
         } catch (Throwable t) {
             Log.w(TAG, "setMine failed", t);
@@ -292,6 +306,18 @@ public class AlarmReceiver extends BroadcastReceiver {
 
     private void launch(Context ctx, String target) {
         try {
+            // 目标已经在前台：只当判活用，不再 START 一次（否则开机兜底那几步会重复拉起）
+            String fg = GuardService.lastFg();
+            if (fg != null && fg.equals(target)) {
+                Log.i(TAG, "alarm launch skipped, already foreground " + target);
+                return;
+            }
+            // 急救界面在用户手上：绝不抢它的前台，否则看起来就像急救自己闪退了
+            if (GuardService.SELF.equals(fg) || selfUiActive(
+                    ctx.getSharedPreferences("guard", Context.MODE_PRIVATE))) {
+                Log.i(TAG, "alarm launch skipped, rescue ui foreground");
+                return;
+            }
             Intent i = launcherIntentFor(ctx, target);
             if (i == null) {
                 Log.w(TAG, "alarm launch: target missing " + target);

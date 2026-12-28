@@ -15,7 +15,6 @@ import android.provider.Settings;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
-import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -26,9 +25,35 @@ public class GuardService extends AccessibilityService {
     public static final String ORIGIN = "com.huawei.acp.hitvvideo";
     public static final String SELF = "com.doubao.rescue";
     public static final String SELF_SERVICE = "com.doubao.rescue/com.doubao.rescue.GuardService";
-    public static final String RESCUE = "com.doubao.rescue";
 
     private static final String TAG = "DoubaoGuard";
+    /** 最近一次看到的前台包名：给闹钟看门狗等「不在无障碍服务里」的组件复用，省一次 IPC */
+    private static volatile String lastFgPkg = null;
+    /** 最近一个「非急救自己」的前台应用：急救退出时用它判断能不能退回原应用 */
+    private static volatile String lastAppPkg = null;
+    /** 无障碍事件里带过来的前台包名，2 秒内有效（比主动读节点树便宜得多） */
+    private static volatile String evPkg = null;
+    private static volatile long evAt = 0L;
+    /** 最近一次「主动读树 / 事件」得到的前台包名 + 时间：稳定状态下复用 1.5 秒，省掉一秒一读树 */
+    private static volatile String readPkg = null;
+    private static volatile long readAt = 0L;
+
+    public static String lastApp() {
+        return lastAppPkg;
+    }
+
+    public static String lastFg() {
+        return lastFgPkg;
+    }
+
+    /** 服务对象本身：界面和闹钟都在同一个进程里，直接看这个字段最准，也比问系统省一次 IPC */
+    private static volatile GuardService inst = null;
+
+    /** 守护现在是不是真的绑着（无障碍没掉、服务对象还在） */
+    public static boolean isBound() {
+        return inst != null;
+    }
+
     /** 讯飞那两个无障碍插件会吞掉遥控按键（只留电源键能用），一律从列表里摘掉 */
     private static final String IF_PREFIX = "com.iflytek.xiri";
     /** 清洗节流：固件/讯飞自己会把条目写回来，但别跟它对写到发热 */
@@ -38,8 +63,15 @@ public class GuardService extends AccessibilityService {
 
     /** 轮询间隔：看前台是哪个包 */
     private static final long POLL_MS = 1000L;
+    /** 刚亮屏/刚绑定的头一段用快节拍扫前台，别让「发现原厂桌面」白等最多 1 秒 */
+    private static final long POLL_FAST_MS = 300L;
+    private static final long WAKE_FAST_MS = 15000L;
     /** 灭屏（待机）时完全停轮询，亮屏再接着跑 */
     private boolean screenOn = true;
+    /** 快节拍窗口的截止时间（只在亮屏/唤醒后的一小段时间内有效） */
+    private long wakeFastUntil = 0L;
+    /** 记录「上一次是灭屏」，用来区分真正的待机唤醒和普通亮屏 */
+    private boolean wasScreenOff = false;
     private BroadcastReceiver screenRx = null;
     /** 仅开机一次模式：开跑多久后停止轮询 */
     private static final long ONCE_STOP_AFTER_MS = 45000L;
@@ -90,8 +122,16 @@ public class GuardService extends AccessibilityService {
                 Log.w(TAG, "tick error", t);
             }
             if (state != ST_STOP) {
-                // 亮屏 1 秒一跳；灭屏但还在放声音就 5 秒一跳（只为了压住声音）
-                handler.postDelayed(this, screenOn ? POLL_MS : 5000L);
+                // 亮屏 1 秒一跳；灭屏就不再起床（靠 SCREEN_ON 广播叫醒），
+                // 只有「灭屏但还在放声音」才保持 5 秒慢速压声音
+                if (screenOn) {
+                    handler.postDelayed(this, fastPolling() ? POLL_FAST_MS : POLL_MS);
+                } else if (musicActive()) {
+                    handler.postDelayed(this, 5000L);
+                } else if (armed) {
+                    // 自启动这一轮还没走完，灭屏也继续（用户可能刚开机就把电视关了）
+                    handler.postDelayed(this, POLL_MS);
+                }
             }
         }
     };
@@ -127,6 +167,206 @@ public class GuardService extends AccessibilityService {
         }
     };
 
+    // ---------- 开机 / 待机唤醒 后自动打开应用 ----------
+    // 只有这两个时机会「武装」一轮；按 HOME、退出应用、切桌面等一律不触发。
+
+    private static final long APP_ARM_TIMEOUT_MS = 40000L;
+    private static final long APP_PROBE_MS = 500L;
+    private static final long APP_AFTER_DESK_MS = 800L;
+    private static final long APP_VERIFY_MS = 6000L;
+
+    private boolean armed = false;
+    /** 目标桌面连续被看到几次（500ms 一次），2 次算「绘制完成、稳住了」 */
+    private int deskHits = 0;
+    private int appTries = 0;
+    private long armedAt = 0L;
+    private boolean launchPosted = false;
+
+    private final Runnable appProbe = new Runnable() {
+        public void run() {
+            try {
+                checkAppRound();
+            } catch (Throwable t) {
+                Log.w(TAG, "app probe error", t);
+            }
+        }
+    };
+
+    private final Runnable appLaunchRun = new Runnable() {
+        public void run() {
+            try {
+                launchAppNow();
+            } catch (Throwable t) {
+                Log.w(TAG, "app launch error", t);
+            }
+        }
+    };
+
+    private final Runnable appVerify = new Runnable() {
+        public void run() {
+            try {
+                verifyApp();
+            } catch (Throwable t) {
+                Log.w(TAG, "app verify error", t);
+            }
+        }
+    };
+
+    /** 现在是不是处在「快节拍」窗口：刚亮屏那几秒 */
+    private boolean fastPolling() {
+        return wakeFastUntil > 0L && System.currentTimeMillis() < wakeFastUntil;
+    }
+
+    /** 打开快节拍窗口（亮屏 / 刚绑定都用一下），过一会儿自动回落成 1 秒 */
+    private void openFastWindow() {
+        wakeFastUntil = System.currentTimeMillis() + WAKE_FAST_MS;
+    }
+
+    /** 武装一轮。只在开机时调用（待机唤醒触发已按用户要求去掉） */
+    private void armAppRound() {
+        try {
+            String app = prefs().getString("atApp", "");
+            if (app == null || app.length() == 0) return;
+            if (!Launcher.installed(this, app)) {
+                OpLog.add(this, "自启动应用不见了，跳过");
+                Launcher.invalidate(app);
+                return;
+            }
+            armed = true;
+            deskHits = 0;
+            appTries = 0;
+            launchPosted = false;
+            armedAt = System.currentTimeMillis();
+            handler.removeCallbacks(appProbe);
+            handler.postDelayed(appProbe, APP_PROBE_MS);
+            Log.i(TAG, "auto app armed " + app);
+            OpLog.add(this, "开机自启动 已就绪");
+        } catch (Throwable t) {
+        }
+    }
+
+    private void disarmAppRound() {
+        armed = false;
+        deskHits = 0;
+        launchPosted = false;
+        handler.removeCallbacks(appProbe);
+        handler.removeCallbacks(appLaunchRun);
+        handler.removeCallbacks(appVerify);
+    }
+
+    /** 500ms 看一眼：目标桌面稳住了就在 800ms 后开应用；25 秒没等到就放弃 */
+    private void checkAppRound() {
+        if (!armed) return;
+        long now = System.currentTimeMillis();
+        if (now - armedAt > APP_ARM_TIMEOUT_MS) {
+            Log.i(TAG, "auto app timeout");
+            OpLog.add(this, "自启动超时放弃");
+            disarmAppRound();
+            return;
+        }
+        String app = prefs().getString("atApp", "");
+        String target = prefs().getString("target", "app.orchard.tv");
+        if (app == null || app.length() == 0) {
+            disarmAppRound();
+            return;
+        }
+        String fg = foregroundPackage();
+        if (app.equals(fg)) {
+            Log.i(TAG, "auto app already in front");
+            disarmAppRound();
+            return;
+        }
+        if (target.equals(fg)) {
+            deskHits++;
+            if (deskHits >= 2 && !launchPosted) {
+                launchPosted = true;
+                handler.postDelayed(appLaunchRun, APP_AFTER_DESK_MS);
+                return;
+            }
+        } else if (deskHits > 0) {
+            // 唤醒时固件会在原厂桌面和三方桌面之间来回抢前台，一次没对上就清零会永远等不到；
+            // 改成衰减：短暂被抢就等它回来，长时间不在桌面才归零
+            deskHits--;
+        }
+        handler.postDelayed(appProbe, APP_PROBE_MS);
+    }
+
+    private void launchAppNow() {
+        if (!armed) return;
+        String app = prefs().getString("atApp", "");
+        String target = prefs().getString("target", "app.orchard.tv");
+        if (app == null || app.length() == 0) {
+            disarmAppRound();
+            return;
+        }
+        String fg = foregroundPackage();
+        if (app.equals(fg)) {
+            disarmAppRound();
+            return;
+        }
+        // 只在「桌面在前台」时下手：绝不把用户正在用的应用顶掉
+        if (!target.equals(fg)) {
+            launchPosted = false;
+            deskHits = 0;
+            handler.postDelayed(appProbe, APP_PROBE_MS);
+            return;
+        }
+        appTries++;
+        boolean ok = Launcher.start(this, app, true);
+        Log.i(TAG, "auto app launch #" + appTries + " " + app + " ok=" + ok);
+        if (!ok) {
+            OpLog.add(this, "自启动拉起失败");
+            disarmAppRound();
+            return;
+        }
+        OpLog.add(this, "开机自启动 " + appName(app));
+        handler.postDelayed(appVerify, APP_VERIFY_MS);
+    }
+
+    /** 6 秒后确认：没进前台就再拉一次，总共最多两次 */
+    private void verifyApp() {
+        if (!armed) return;
+        String app = prefs().getString("atApp", "");
+        if (app == null || app.length() == 0) {
+            disarmAppRound();
+            return;
+        }
+        String fg = foregroundPackage();
+        if (SELF.equals(fg)) {
+            // 用户已经进急救了：别再拉起应用抢他的前台
+            Log.i(TAG, "auto app verify skipped, rescue ui foreground");
+            disarmAppRound();
+            return;
+        }
+        if (app.equals(fg)) {
+            disarmAppRound();
+            return;
+        }
+        if (appTries >= 2) {
+            Log.i(TAG, "auto app retry exhausted");
+            disarmAppRound();
+            return;
+        }
+        launchPosted = false;
+        deskHits = 0;
+        handler.postDelayed(appProbe, APP_PROBE_MS);
+    }
+
+    /** 包名换成给人看的名字（日志用） */
+    static String appName(Context c, String pkg) {
+        try {
+            android.content.pm.ApplicationInfo ai = c.getPackageManager().getApplicationInfo(pkg, 0);
+            CharSequence l = c.getPackageManager().getApplicationLabel(ai);
+            if (l != null && l.length() > 0) return l.toString();
+        } catch (Throwable t) {
+        }
+        return pkg;
+    }
+
+    private String appName(String pkg) {
+        return appName(this, pkg);
+    }
+
     /**
      * 白名单化：列表里只留自研守护，其它任何无障碍服务一律摘掉。
      * 这个固件（5.1.1 / CIBN）上，只要有一个「能吞按键」的服务绑着（讯飞插件、Halo 的
@@ -161,6 +401,7 @@ public class GuardService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        inst = this;
         Log.i(TAG, "service connected");
         try {
             prefs().edit().putLong("aliveAt", System.currentTimeMillis()).apply();
@@ -190,9 +431,22 @@ public class GuardService extends AccessibilityService {
         lastBeatAt = startedAt;
         suppressAt = startedAt + SUPPRESS_MS;
         scheduleWatchdog(this);
+        // 开机首次绑定：武装「开机自启动」这一轮。
+        // 用 bootAt 去重，看门狗后续的重绑不会再触发一次
+        try {
+            SharedPreferences p = prefs();
+            long bootAt = p.getLong("bootAt", 0L);
+            long doneFor = p.getLong("appRoundFor", 0L);
+            if (bootAt > 0L && bootAt != doneFor) {
+                p.edit().putLong("appRoundFor", bootAt).apply();
+                armAppRound();
+            }
+        } catch (Throwable t) {
+        }
         handler.removeCallbacks(loop);
         handler.removeCallbacks(launchRun);
         watchScreen();
+        openFastWindow();
         if (screenOn) handler.postDelayed(loop, 400L);
         else Log.i(TAG, "screen off at bind, polling paused");
     }
@@ -206,21 +460,7 @@ public class GuardService extends AccessibilityService {
                 public void onReceive(Context c, Intent i) {
                     if (i == null || i.getAction() == null) return;
                     boolean on = Intent.ACTION_SCREEN_ON.equals(i.getAction());
-                    screenOn = on;
-                    handler.removeCallbacks(loop);
-                    if (!on && musicActive()) {
-                        Log.i(TAG, "screen off but audio playing, keep polling slow");
-                        handler.postDelayed(loop, 5000L);
-                        return;
-                    }
-                    if (on) {
-                        Log.i(TAG, "screen on, resume polling");
-                        // 亮屏立刻把看门狗拉回 2 秒节奏：待机期掉的无障碍绑定要尽快补回来
-                        GuardService.scheduleWatchdog(GuardService.this);
-                        handler.postDelayed(loop, 600L);
-                    } else {
-                        Log.i(TAG, "screen off, pause polling");
-                    }
+                    handleScreenChange(on);
                 }
             };
             IntentFilter f = new IntentFilter();
@@ -229,6 +469,44 @@ public class GuardService extends AccessibilityService {
             registerReceiver(screenRx, f);
         } catch (Throwable t) {
             Log.w(TAG, "watchScreen failed", t);
+        }
+    }
+
+    /**
+     * 亮灭屏统一入口：广播和看门狗校对都走这里。
+     * 广播是动态注册的，进程被杀就收不到，所以看门狗每跳会主动核对一次状态再喂进来，
+     * 这样「广播丢了导致永远停在停工」这个死角就不存在了。
+     */
+    private void handleScreenChange(boolean on) {
+        if (on == screenOn) return;
+        screenOn = on;
+        handler.removeCallbacks(loop);
+        if (!on && musicActive()) {
+            Log.i(TAG, "screen off but audio playing, keep polling slow");
+            handler.postDelayed(loop, 5000L);
+            return;
+        }
+        if (on) {
+            Log.i(TAG, "screen on, resume polling");
+            // 亮屏立刻把看门狗拉回正常节奏：待机期掉的无障碍绑定要尽快补回来
+            GuardService.scheduleWatchdog(this);
+            handler.postDelayed(loop, 600L);
+            openFastWindow();
+            wasScreenOff = false;
+        } else {
+            wasScreenOff = true;
+            Log.i(TAG, "screen off, pause polling");
+        }
+    }
+
+    /** 给闹钟看门狗用：它每跳自己核对一次亮灭屏，广播丢了也不会一直停工 */
+    public static void notifyScreenState(boolean on) {
+        GuardService s = inst;
+        if (s == null) return;
+        try {
+            s.handleScreenChange(on);
+        } catch (Throwable t) {
+            Log.w(TAG, "sync screen failed", t);
         }
     }
 
@@ -282,6 +560,17 @@ public class GuardService extends AccessibilityService {
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (state == ST_STOP) return;
         if (event != null && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            // 顺手把前台包名缓存下来：后面 1 秒一跳的判定直接读缓存，不必再构建节点树
+            try {
+                CharSequence p = event.getPackageName();
+                if (p != null) {
+                    evPkg = p.toString();
+                    evAt = System.currentTimeMillis();
+                    lastFgPkg = evPkg;
+                    if (!SELF.equals(evPkg)) lastAppPkg = evPkg;
+                }
+            } catch (Throwable t) {
+            }
             try {
                 tick();
             } catch (Throwable t) {
@@ -318,7 +607,9 @@ public class GuardService extends AccessibilityService {
         // 待机且没声音：什么都不判定；待机但还有声音在放，继续跑（压声音用）
         if (!screenOn && !musicActive()) return;
         String pkg = foregroundPackage();
+        lastFgPkg = pkg;
         if (pkg == null || SELF.equals(pkg)) return;
+        lastAppPkg = pkg;
         // 刚绑定 / 刚改开关的抑制期内只看不干，避免把急救界面顶掉
         if (System.currentTimeMillis() < suppressUntil()) return;
 
@@ -335,6 +626,9 @@ public class GuardService extends AccessibilityService {
             if (!pending && System.currentTimeMillis() - lastLaunchAt > DEBOUNCE_MS) {
                 int delay = prefs().getInt("delay", 2);
                 if (delay < 0) delay = 0;
+                // 唤醒是热启动：固件已经把原厂桌面画完了，不用像冷开机那样等满；
+                // 压到 1 秒，被固件清掉的话 2.6 秒那一下复核会立刻补拉
+                if (fastPolling() && delay > 1) delay = 1;
                 pending = true;
                 Log.i(TAG, "schedule launch in " + delay + "s");
                 handler.postDelayed(launchRun, delay * 1000L);
@@ -454,18 +748,27 @@ public class GuardService extends AccessibilityService {
         }
     }
 
-    /** 拉起后 6 秒复核：原厂桌面自己会清后台，把我们刚拉起的桌面一起杀掉，靠闹钟再补一刀 */
+    /**
+     * 拉起后复核：原厂桌面会清一次后台，把我们刚拉起的桌面一起杀掉。
+     * 原来是 6 秒后才补一刀，屏幕就白等 6 秒；改成 2.6 秒先查一次（桌面没起来就立刻补拉），
+     * 7 秒再查一次兜底。
+     */
     public static void scheduleVerify(android.content.Context ctx, String target) {
+        scheduleVerifyAt(ctx, target, 2600L, 111);
+        scheduleVerifyAt(ctx, target, 7000L, 112);
+    }
+
+    private static void scheduleVerifyAt(android.content.Context ctx, String target,
+                                        long afterMs, int req) {
         try {
             android.app.AlarmManager am =
                     (android.app.AlarmManager) ctx.getSystemService(ALARM_SERVICE);
             Intent i = new Intent(ctx, AlarmReceiver.class);
             i.putExtra("step", 11);
             i.putExtra("target", target);
-            android.app.PendingIntent pi = android.app.PendingIntent.getBroadcast(ctx, 111, i,
+            android.app.PendingIntent pi = android.app.PendingIntent.getBroadcast(ctx, req, i,
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT);
-            am.set(android.app.AlarmManager.RTC_WAKEUP,
-                    System.currentTimeMillis() + 6000L, pi);
+            am.set(android.app.AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + afterMs, pi);
         } catch (Throwable t) {
             Log.w(TAG, "verify alarm failed", t);
         }
@@ -502,11 +805,25 @@ public class GuardService extends AccessibilityService {
     }
 
     private String foregroundPackage() {
+        // 无障碍事件刚带过来的包名（2 秒内有效）直接复用，省掉一次读节点树的跨进程开销；
+        // 超过 2 秒或没收到事件时才主动读一次兜底
+        long now = System.currentTimeMillis();
+        String ev = evPkg;
+        if (ev != null && now - evAt < 2000L) {
+            readPkg = ev;
+            readAt = now;
+            return ev;
+        }
+        // 兜底读树是最贵的一步：快节拍窗口（开机/唤醒那十几秒）每次都读，保证发现原厂桌面够快；
+        // 稳定状态下 1.5 秒内的结果直接复用，切窗口主要靠上面的事件，不会漏
+        if (!fastPolling() && readPkg != null && now - readAt < 1500L) return readPkg;
         try {
             AccessibilityNodeInfo root = getRootInActiveWindow();
             if (root == null) return null;
             String pkg = root.getPackageName() == null ? null : root.getPackageName().toString();
             root.recycle();
+            readPkg = pkg;
+            readAt = now;
             return pkg;
         } catch (Throwable t) {
             return null;
@@ -515,31 +832,7 @@ public class GuardService extends AccessibilityService {
 
     /** 目标桌面的真实入口：优先它声明为 HOME 的 Activity，再退 LAUNCHER/INFO 入口 */
     private Intent launcherIntentFor(String pkg) {
-        if (pkg == null || pkg.length() == 0) return null;
-        try {
-            Intent q = new Intent(Intent.ACTION_MAIN);
-            q.addCategory(Intent.CATEGORY_HOME);
-            java.util.List<android.content.pm.ResolveInfo> ris =
-                    getPackageManager().queryIntentActivities(q, 0);
-            if (ris != null) {
-                for (int k = 0; k < ris.size(); k++) {
-                    android.content.pm.ResolveInfo ri = ris.get(k);
-                    if (ri == null || ri.activityInfo == null) continue;
-                    if (pkg.equals(ri.activityInfo.packageName)) {
-                        Intent i = new Intent(Intent.ACTION_MAIN);
-                        i.setClassName(ri.activityInfo.packageName, ri.activityInfo.name);
-                        return i;
-                    }
-                }
-            }
-        } catch (Throwable t) {
-        }
-        try {
-            Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
-            if (i != null) return i;
-        } catch (Throwable t) {
-        }
-        return null;
+        return Launcher.intentFor(this, pkg);
     }
 
     private void launchTarget(String target) {
@@ -561,51 +854,6 @@ public class GuardService extends AccessibilityService {
         }
     }
 
-    /** 风暴刹车：停轮询、关闭自身无障碍、拉起急救 */
-    private void brake() {
-        state = ST_STOP;
-        Log.w(TAG, "STORM detected -> brake");
-        try {
-            SharedPreferences p = prefs();
-            p.edit().putBoolean("stormHit", true).apply();
-        } catch (Throwable t) {
-        }
-        disableSelf();
-        try {
-            Intent i = getPackageManager().getLaunchIntentForPackage(RESCUE);
-            if (i != null) {
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "rescue start failed", t);
-        }
-        try {
-            Toast.makeText(this, "检测到桌面争抢，守护已自动停止", Toast.LENGTH_LONG).show();
-        } catch (Throwable t) {
-        }
-    }
-
-    private void disableSelf() {
-        try {
-            ContentResolver cr = getContentResolver();
-            String cur = Settings.Secure.getString(cr, "enabled_accessibility_services");
-            if (cur == null) return;
-            String[] parts = cur.split(":");
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < parts.length; i++) {
-                String p = parts[i];
-                if (p == null || p.length() == 0) continue;
-                if (p.equals(SELF_SERVICE)) continue;
-                if (sb.length() > 0) sb.append(':');
-                sb.append(p);
-            }
-            Settings.Secure.putString(cr, "enabled_accessibility_services", sb.toString());
-        } catch (Throwable t) {
-            Log.w(TAG, "disableSelf failed", t);
-        }
-    }
-
     @Override
     public void onInterrupt() {
         state = ST_STOP;
@@ -614,6 +862,7 @@ public class GuardService extends AccessibilityService {
     @Override
     public boolean onUnbind(Intent intent) {
         state = ST_STOP;
+        inst = null;
         clearBeat();
         handler.removeCallbacks(loop);
         return super.onUnbind(intent);
@@ -622,6 +871,7 @@ public class GuardService extends AccessibilityService {
     @Override
     public void onDestroy() {
         state = ST_STOP;
+        inst = null;
         clearBeat();
         handler.removeCallbacks(loop);
         try {

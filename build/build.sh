@@ -18,6 +18,14 @@ OUT=${OUT:-$ROOT/dist/hitv-desktop-guard.apk}
 rm -rf "$W" && mkdir -p "$W/compiled" "$W/classes" "$W/dex"
 
 cd "$S"
+# 编译期 ecj 用的是新版 JDK 的 java.* 类，Android 5.1.1 上不存在的方法会「编得过、真机崩」。
+# 已经踩过的坑：ConcurrentHashMap.keySet() 返回 KeySetView -> NoSuchMethodError 崩进程。
+BAD='\.keySet\(\)|getOrDefault\(|removeIf\(|String\.join\(|\.stream\(|computeIfAbsent\(|java\.time|java\.util\.Base64|\.forEach\('
+if grep -rEn "$BAD" java >/dev/null 2>&1; then
+  echo "!! 发现 Java 8+ 专属 API（Android 5.1.1 没有，装了会崩）：" >&2
+  grep -rEn "$BAD" java >&2
+  exit 1
+fi
 "$T/aapt2" compile --dir res -o "$W/compiled/res.zip"
 "$T/aapt2" link -o "$W/base.apk" -I "$T/resjar.jar" --manifest AndroidManifest.xml \
   --min-sdk-version 22 --target-sdk-version 22 -R "$W/compiled/res.zip" --auto-add-overlay

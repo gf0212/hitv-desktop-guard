@@ -10,21 +10,21 @@ import java.util.Locale;
 
 /**
  * 简易操作日志：全部塞在 guard 这个 SharedPreferences 的一个字符串里，
- * 一行一条、最新在最上面、最多留 10 条，界面上只读展示。
+ * 一行一条、最新在最上面、最多留 14 条（左侧还有空间，多留几条方便追问题），界面上只读展示。
  */
 public class OpLog {
 
     public static final String KEY = "oplog";
-    public static final int MAX = 10;
+    public static final int MAX = 18;
 
     private static SharedPreferences p(Context ctx) {
         return ctx.getSharedPreferences("guard", Context.MODE_PRIVATE);
     }
 
-    /** 记一条：自动加 HH:mm 时间戳，只保留最近 MAX 条 */
+    /** 记一条：自动加 HH:mm:ss 时间戳，只保留最近 MAX 条 */
     public static void add(Context ctx, String what) {
         try {
-            String line = new SimpleDateFormat("HH:mm", Locale.US).format(new Date()) + " "
+            String line = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()) + " "
                     + (what == null ? "" : what);
             String old = p(ctx).getString(KEY, "");
             StringBuilder sb = new StringBuilder(line);
